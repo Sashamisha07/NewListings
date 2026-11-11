@@ -1,0 +1,137 @@
+{
+  "script": "scripts/census_7d.py",
+  "workers": 3,
+  "chunk_blocks_init": 100000,
+  "chunk_blocks_scans": 300000,
+  "swap_mode": "server-side topic1 filter on pool-id list (Arrow client)",
+  "block_search_seconds": 0.0,
+  "window": {
+    "start_utc": "2026-11-04T00:00:00Z",
+    "end_utc_exclusive": "2026-11-11T00:00:00Z",
+    "start_ts": 1793750400,
+    "end_ts": 1794355200,
+    "first_block": 53480527,
+    "first_block_ts": 1793750401,
+    "end_block_exclusive": 55824122,
+    "last_block_in_window": 55824121,
+    "last_block_ts": 1794355199,
+    "first_block_after_ts": 1794355200
+  },
+  "chain_head": {
+    "hypersync_height": 56220009,
+    "rpc_head": 56220011,
+    "scan_to_block_inclusive": 56220009,
+    "head_ts": 1794434377,
+    "run_started_utc": "2026-11-11T21:59:37Z"
+  },
+  "eth_usd_reference": {
+    "pool_id": "0xe070797535b13431808f8fc81fdbe7b41362960ed0b55bc2b6117c49c51b7eb9",
+    "currency0": "0x0000000000000000000000000000000000000000",
+    "currency1": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "n_swaps_used": 7050,
+    "median_price_usd_per_eth": 2229.081663282932,
+    "window_eth_volume_incl_through_head": 5335.898968865826,
+    "note": "median of per-swap |USDC|/|ETH| over swaps with block ts in the 7-day window; unweighted; pool = highest abs ETH-side volume among ETH|WETH/USDC v4 pools (volume measured window start..head)",
+    "runner_ups": [
+      {
+        "pool_id": "0x96d4b53a38337a5733179751781178a2613306063c511b78cd02684739288c0a",
+        "eth_volume": 2899.6643089863396
+      },
+      {
+        "pool_id": "0x4cd11e745c0f2645b5dbd50f49f50a5b4aa0a9eaacd84d2a871d10c1784b84ce",
+        "eth_volume": 322.0799047674951
+      },
+      {
+        "pool_id": "0xaf15cd1f9c3874bbcfddfc2b544544612c9de8c8bae28ba21c129c6b286c1e19",
+        "eth_volume": 307.2552455868201
+      }
+    ]
+  },
+  "observed_wall_from_cache_mtimes": {
+    "init": {
+      "n_chunks": 24,
+      "mtime_span_seconds": 118.0
+    },
+    "ref": {
+      "n_chunks": 108,
+      "mtime_span_seconds": 788.6
+    },
+    "swapc": {
+      "n_chunks": 10,
+      "mtime_span_seconds": 716.0
+    },
+    "modc": {
+      "n_chunks": 10,
+      "mtime_span_seconds": 498.3
+    }
+  },
+  "timing_notes": "Rate limit observed on HyperSync: 15000 units / 60 s window, flat cost 1000 per request => max 15 requests/min regardless of size. JSON HTTP returns ~1000 logs/response; the Arrow client (hypersync python) returned ~5000 logs/response, so it is used for Swap/ModifyLiquidity. Stats for stages loaded from cache are replayed from the original run; wall_seconds of replayed stages are ~0 (see observed_wall_from_cache_mtimes). bytes_decoded for the Arrow client is an estimate (data hex + topics/hashes), bytes_wire not measured (0).",
+  "timing_per_query_type": {
+    "block_ts": {
+      "requests": 4,
+      "events": 0,
+      "bytes_decoded": 652,
+      "bytes_wire": 652,
+      "req_seconds": 0.67,
+      "wall_seconds": 0.0,
+      "n_429": 2
+    },
+    "Initialize": {
+      "requests": 28,
+      "events": 14508,
+      "bytes_decoded": 13340510,
+      "bytes_wire": 13340510,
+      "req_seconds": 17.93,
+      "wall_seconds": 0.1,
+      "cached_replayed_requests": 28
+    },
+    "Initialize_refcands": {
+      "requests": 207,
+      "events": 1872,
+      "bytes_decoded": 1145807,
+      "bytes_wire": 1145807,
+      "req_seconds": 1411.54,
+      "wall_seconds": 0.03,
+      "cached_replayed_requests": 207
+    },
+    "Swap": {
+      "requests": 214,
+      "events": 1103562,
+      "bytes_decoded": 644480208,
+      "bytes_wire": 0,
+      "req_seconds": 2554.7,
+      "wall_seconds": 0.05,
+      "cached_replayed_requests": 214
+    },
+    "ModifyLiquidity": {
+      "requests": 152,
+      "events": 803465,
+      "bytes_decoded": 366380040,
+      "bytes_wire": 0,
+      "req_seconds": 1805.55,
+      "wall_seconds": 0.74,
+      "cached_replayed_requests": 152
+    }
+  },
+  "total_wall_seconds": 15.1,
+  "totals": {
+    "n_pools": 14508,
+    "duplicates_skipped": 0,
+    "by_quote": {
+      "WETH": 5178,
+      "ETH": 4124,
+      "USDC": 1530,
+      "OTHER": 3657,
+      "WETH/USDC": 5,
+      "ETH/USDC": 10,
+      "ETH/WETH": 4
+    },
+    "n_pools_with_swaps": 7348,
+    "total_swaps": 972222,
+    "n_modify_events_for_pools": 803465,
+    "n_positive_modify": 150626,
+    "n_positive_noncreator": 24945,
+    "n_noncreator_same_tx_as_init": 0,
+    "n_distinct_hooks": 1078
+  }
+}

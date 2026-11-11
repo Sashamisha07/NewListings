@@ -1,8 +1,8 @@
 """7-day census of Uniswap v4 pools initialized on Base. READ-ONLY (HyperSync queries + public RPC eth_* reads).
-Usage: python3 scripts/census_7d.py [--workers 8] [--chunk 100000] [--swap-mode all|filter]
+Usage: python3 scripts/census_7d.py [--workers 3] [--chunk 100000] [--scan-chunk 300000]
 Timestamps always come from block timestamps (Base block time changed 2s -> 0.2s on 2026-11-05)."""
 import argparse, csv, json, os, statistics, sys, threading, time, urllib.request
-from collections import defaultdict
+from collections import defaultdict, Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import requests
@@ -30,8 +30,12 @@ def sess():
         _tls.s.headers.update({"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", "User-Agent": "python-rpc-client"})
     return _tls.s
 
+_pause_until = [0.0]
+
 def hs_query(body, kind):
-    for attempt in range(8):
+    for attempt in range(60):
+        w = _pause_until[0] - time.time()
+        if w > 0: time.sleep(w)
         t0 = time.time()
         try:
             r = sess().post(HS + "/query", data=json.dumps(body), timeout=120)
@@ -39,6 +43,10 @@ def hs_query(body, kind):
                 dt = time.time() - t0
                 j = r.json()
                 n = sum(len(d.get("logs", [])) for d in j["data"])
+                if getattr(_tls, "cap", None) is not None:
+                    c = _tls.cap.setdefault(kind, {"requests": 0, "events": 0, "bytes_decoded": 0, "bytes_wire": 0, "req_seconds": 0.0})
+                    c["requests"] += 1; c["events"] += n; c["bytes_decoded"] += len(r.content)
+                    c["bytes_wire"] += int(r.headers.get("Content-Length", 0) or 0) or len(r.content); c["req_seconds"] += dt
                 with _lock:
                     s = STATS[kind]
                     s["requests"] += 1; s["events"] += n; s["bytes_decoded"] += len(r.content)
@@ -48,7 +56,11 @@ def hs_query(body, kind):
             err = "HTTP %s %s" % (r.status_code, r.text[:200])
         except Exception as e:
             err = repr(e)
-        time.sleep(min(2 ** attempt, 30))
+        if "429" in err:
+            _pause_until[0] = max(_pause_until[0], time.time() + min(5 + 2 * attempt, 30))  # all threads back off together
+            with _lock: STATS[kind]["n_429"] = STATS[kind].get("n_429", 0) + 1
+        else:
+            time.sleep(min(2 ** attempt, 30))
     raise RuntimeError("HyperSync query failed: " + err)
 
 def hs_paginate(frm, to, logsel, fields, kind):
@@ -75,8 +87,13 @@ def rpc(m, p):
             if attempt == 5: raise
             time.sleep(1 + attempt)
 
+def T(x):
+    return int(x, 16) if isinstance(x, str) else int(x)
+
 def block_ts(n):
-    return int(rpc("eth_getBlockByNumber", [hex(n), False])["timestamp"], 16)
+    """Block timestamp via HyperSync include_all_blocks (public RPC is non-archive)."""
+    j = hs_query({"from_block": n, "to_block": n + 1, "include_all_blocks": True, "field_selection": {"block": ["number", "timestamp"]}}, "block_ts")
+    return T(j["data"][0]["blocks"][0]["timestamp"])
 
 def first_block_at_or_after(ts, hi):
     lo = 1
@@ -105,6 +122,81 @@ def parse_entries(data_entries):
         for l in d.get("logs", []):
             yield l, txs.get(l.get("transaction_hash")), blks.get(l["block_number"])
 
+CACHE = "/tmp/claude-0/-home-user-newlistings/d7a4e132-dc28-5145-bee3-ea6b0670789e/scratchpad/cache"
+
+def cached(name, fn):
+    """Pickle cache of intermediate raw results (scratchpad only) so a crash/429 does not lose finished work."""
+    import pickle
+    os.makedirs(CACHE, exist_ok=True)
+    f = os.path.join(CACHE, name + ".pkl")
+    if os.path.exists(f):
+        return pickle.load(open(f, "rb"))
+    v = fn()
+    pickle.dump(v, open(f, "wb"))
+    return v
+
+def chunk_cached(kind, fn):
+    """Wrap a per-range worker: caches (result, stats) per range on disk; replays stats when loaded from cache."""
+    import pickle
+    def w(r):
+        os.makedirs(CACHE, exist_ok=True)
+        f = os.path.join(CACHE, "%s_%d_%d.pkl" % (kind, r[0], r[1]))
+        if os.path.exists(f):
+            res, cap = pickle.load(open(f, "rb"))
+            with _lock:
+                for k, c in cap.items():
+                    for kk, vv in c.items(): STATS[k][kk] += vv
+                    STATS[k]["cached_replayed_requests"] = STATS[k].get("cached_replayed_requests", 0) + c["requests"]
+            return res
+        _tls.cap = {}
+        res = fn(r)
+        cap, _tls.cap = _tls.cap, None
+        pickle.dump((res, cap), open(f + ".tmp", "wb")); os.replace(f + ".tmp", f)
+        return res
+    return w
+
+def hs_client_pages(frm, to, logsel, kind, log_fields, block_fields=("NUMBER", "TIMESTAMP"), tx_fields=()):
+    """Paginate via the official hypersync python client (Arrow transport: ~5x more logs per response than JSON,
+    each request costs the same 1000 rate-limit units). to is exclusive. Yields (logs, tx_by_hash, block_by_number)."""
+    import asyncio
+    from hypersync import HypersyncClient, ClientConfig, Query, LogSelection, FieldSelection, LogField, BlockField, TransactionField
+    async def run():
+        cl = HypersyncClient(ClientConfig(url=HS, api_token=TOKEN))
+        fs = FieldSelection(log=[getattr(LogField, f) for f in log_fields], block=[getattr(BlockField, f) for f in block_fields],
+                            transaction=[getattr(TransactionField, f) for f in tx_fields])
+        out = []
+        cur = frm
+        while cur < to:
+            q = Query(from_block=cur, to_block=to, logs=[LogSelection(address=[PM], topics=logsel)], field_selection=fs)
+            for attempt in range(80):
+                w = _pause_until[0] - time.time()
+                if w > 0: await asyncio.sleep(w)
+                t0 = time.time()
+                try:
+                    r = await cl.get(q)
+                    break
+                except Exception as e:
+                    if attempt == 79: raise
+                    msg = str(e)
+                    with _lock: STATS[kind]["n_errors"] = STATS[kind].get("n_errors", 0) + 1
+                    _pause_until[0] = max(_pause_until[0], time.time() + (min(5 + 2 * attempt, 30) if "429" in msg or "rate" in msg.lower() else min(2 ** attempt, 30)))
+            dt = time.time() - t0
+            logs = r.data.logs
+            payload = sum(len(l.data or "") + 66 * 2 + 66 for l in logs)
+            with _lock:
+                st = STATS[kind]
+                st["requests"] += 1; st["events"] += len(logs); st["bytes_decoded"] += payload; st["req_seconds"] += dt
+            if getattr(_tls, "cap", None) is not None:
+                c = _tls.cap.setdefault(kind, {"requests": 0, "events": 0, "bytes_decoded": 0, "bytes_wire": 0, "req_seconds": 0.0})
+                c["requests"] += 1; c["events"] += len(logs); c["bytes_decoded"] += payload; c["req_seconds"] += dt
+            txs = {t.hash: t for t in (r.data.transactions or [])}
+            blks = {b.number: b for b in (r.data.blocks or [])}
+            out.append((logs, txs, blks))
+            if r.next_block <= cur: raise RuntimeError("no progress at %d" % cur)
+            cur = r.next_block
+        return out
+    return asyncio.run(run())
+
 def split_ranges(a, b, chunk):
     return [(x, min(x + chunk, b)) for x in range(a, b, chunk)]
 
@@ -120,23 +212,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--chunk", type=int, default=100000)
-    ap.add_argument("--swap-mode", default="all", choices=["all", "filter"])
+    ap.add_argument("--scan-chunk", type=int, default=300000, help="block range per worker task for Swap/ModifyLiquidity scans")
     ap.add_argument("--pool-limit", type=int, default=0, help="debug: limit pools")
     a = ap.parse_args()
     T0 = time.time()
-    meta = {"script": "scripts/census_7d.py", "workers": a.workers, "chunk_blocks": a.chunk, "swap_mode": a.swap_mode}
+    meta = {"script": "scripts/census_7d.py", "workers": a.workers, "chunk_blocks_init": a.chunk, "chunk_blocks_scans": a.scan_chunk, "swap_mode": "server-side topic1 filter on pool-id list (Arrow client)"}
 
     # ---- head & window
-    hs_height = requests.get(HS + "/height", headers={"Authorization": "Bearer " + TOKEN}, timeout=30).json()["height"]
-    rpc_head = int(rpc("eth_blockNumber", []), 16)
+    def _snap():
+        h = requests.get(HS + "/height", headers={"Authorization": "Bearer " + TOKEN}, timeout=30).json()["height"]
+        return {"hs_height": h, "rpc_head": int(rpc("eth_blockNumber", []), 16), "now_ts": int(time.time())}
+    snap = cached("headsnap", _snap)  # head snapshot pinned in cache so reruns/resumes scan the same range
+    hs_height, rpc_head = snap["hs_height"], snap["rpc_head"]
     head = min(hs_height, rpc_head)  # scan until the HyperSync archive height (exclusive upper bound = head+1)
-    now = datetime.now(timezone.utc)
+    now = datetime.fromtimestamp(snap["now_ts"], timezone.utc)
     end_dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start_dt = end_dt - timedelta(days=7)
     start_ts, end_ts = int(start_dt.timestamp()), int(end_dt.timestamp())
     t = time.time()
-    b_start = first_block_at_or_after(start_ts, head)
-    b_end = first_block_at_or_after(end_ts, head)  # first block of the next day => exclusive end
+    b_start, b_end = cached("bsearch", lambda: (first_block_at_or_after(start_ts, head), first_block_at_or_after(end_ts, head)))  # b_end = first block of the next day => exclusive end
     meta["block_search_seconds"] = round(time.time() - t, 2)
     meta["window"] = {"start_utc": ts_iso(start_ts), "end_utc_exclusive": ts_iso(end_ts), "start_ts": start_ts, "end_ts": end_ts,
                       "first_block": b_start, "first_block_ts": block_ts(b_start), "end_block_exclusive": b_end,
@@ -158,14 +252,14 @@ def main():
             out.extend(parse_entries([d]))
         return out
     with ThreadPoolExecutor(a.workers) as ex:
-        for res in ex.map(init_chunk, split_ranges(b_start, b_end, a.chunk)):
+        for res in ex.map(chunk_cached("init", init_chunk), split_ranges(b_start, b_end, a.chunk)):
             for l, tx, blk in res:
                 w = words(l["data"])
                 pid = l["topic1"].lower()
                 if pid in pools: dup += 1; continue
                 fee = int(w[0], 16)
                 hooks = addr(w[2])
-                pools[pid] = dict(pool_id=pid, init_block=l["block_number"], init_ts=blk["timestamp"] if blk else None, init_tx=l["transaction_hash"],
+                pools[pid] = dict(pool_id=pid, init_block=l["block_number"], init_ts=T(blk["timestamp"]), init_tx=l["transaction_hash"],
                                   creator=tx["from"].lower(), tx_to=(tx.get("to") or "").lower(), currency0=addr(l["topic2"]), currency1=addr(l["topic3"]),
                                   fee=fee, dynamic_fee=int(fee == DYN), tick_spacing=sw(w[1]), hooks=hooks, sqrtPriceX96=int(w[3], 16), init_tick=sw(w[4]))
     STATS["Initialize"]["wall_seconds"] = time.time() - t
@@ -185,10 +279,7 @@ def main():
     # ---- 6a. ETH/USD reference candidates (any time): ETH|WETH / USDC pools on this PoolManager
     t = time.time()
     ref_pools = {}
-    for d in hs_paginate(1, head + 1, {"address": [PM], "topics": [[T_INIT], [], [ZERO.replace("0x", "0x" + "0" * 24), "0x" + "0" * 24 + WETH[2:]], ["0x" + "0" * 24 + USDC[2:]]]},
-                         {"log": ["block_number", "data", "topic1", "topic2", "topic3"]}, "Initialize_refcands") if False else []:
-        pass
-    ref_chunks = split_ranges(b_start - 20_000_000, head + 1, 5_000_000)  # Uniswap v4 on Base live since ~Jan 2025 (block ~25M)
+    ref_chunks = split_ranges(24_000_000, head + 1, a.chunk * 3)  # Uniswap v4 on Base live since ~Jan 2025 (block ~25M); scan from 24M
     def ref_chunk(r):
         out = []
         for d in hs_paginate(max(r[0], 1), r[1], {"address": [PM], "topics": [[T_INIT], [], ["0x" + "0" * 64, "0x" + "0" * 24 + WETH[2:]], ["0x" + "0" * 24 + USDC[2:]]]},
@@ -196,7 +287,7 @@ def main():
             out.extend(l for l, _, _ in parse_entries([d]))
         return out
     with ThreadPoolExecutor(a.workers) as ex:
-        for res in ex.map(ref_chunk, ref_chunks):
+        for res in ex.map(chunk_cached("ref", ref_chunk), ref_chunks):
             for l in res:
                 ref_pools[l["topic1"].lower()] = (addr(l["topic2"]), addr(l["topic3"]))
     STATS["Initialize_refcands"]["wall_seconds"] = time.time() - t
@@ -211,39 +302,30 @@ def main():
     for pid, (c0, c1) in ref_pools.items():
         side.setdefault(pid, ([0], [1]))
     t = time.time()
-    SWAP_FIELDS = {"log": ["block_number", "data", "topic1"], "block": ["number", "timestamp"]}
+    ids_sorted = sorted(pool_ids)
     def swap_chunk(r):
         agg = {}
         prices = defaultdict(list)
-        blkts = {}
-        sel = {"address": [PM], "topics": [[T_SWAP]]}
-        if a.swap_mode == "filter":
-            sel["topics"].append(sorted(pool_ids))
-        cur = r[0]
-        for d in hs_paginate(r[0], r[1], sel, SWAP_FIELDS, "Swap"):
-            for b in d.get("blocks", []):
-                blkts[b["number"]] = b["timestamp"]
-            for l in d.get("logs", []):
-                pid = l["topic1"].lower()
+        for logs, txs, blks in hs_client_pages(r[0], r[1], [[T_SWAP], ids_sorted], "Swap", ["BLOCK_NUMBER", "DATA", "TOPIC1"]):
+            for l in logs:
+                pid = l.topics[1].lower()
                 if pid not in pool_ids: continue
-                w = words(l["data"])
+                ts = T(blks[l.block_number].timestamp)
+                w = words(l.data)
                 a0, a1 = abs(sw(w[0])), abs(sw(w[1]))
                 e = agg.get(pid)
-                bn = l["block_number"]
                 if e is None:
-                    agg[pid] = [1, a0, a1, bn, bn]
+                    agg[pid] = [1, a0, a1, ts, ts]
                 else:
                     e[0] += 1; e[1] += a0; e[2] += a1
-                    if bn < e[3]: e[3] = bn
-                    if bn > e[4]: e[4] = bn
+                    if ts < e[3]: e[3] = ts
+                    if ts > e[4]: e[4] = ts
                 if pid in ref_pools and a0 and a1:
-                    c0, c1 = ref_pools[pid]
-                    prices[pid].append((bn, (a1 / 1e6) / (a0 / 1e18)))
-        return agg, prices, blkts
-    swagg, prices, blkts = {}, defaultdict(list), {}
+                    prices[pid].append((ts, (a1 / 1e6) / (a0 / 1e18)))
+        return agg, dict(prices)
+    swagg, prices = {}, defaultdict(list)
     with ThreadPoolExecutor(a.workers) as ex:
-        for agg, pr, bt in ex.map(swap_chunk, split_ranges(b_start, head + 1, a.chunk)):
-            blkts.update(bt)
+        for agg, pr in ex.map(chunk_cached("swapc", swap_chunk), split_ranges(b_start, head + 1, a.scan_chunk)):
             for pid, e in agg.items():
                 x = swagg.get(pid)
                 if x is None: swagg[pid] = e
@@ -266,7 +348,7 @@ def main():
     if ref_stats:
         top_vol, top = ref_stats[0]
         # only swaps within the window days (timestamp < end_ts)
-        pr = [p for bn, p in prices[top] if blkts.get(bn) is not None and start_ts <= blkts[bn] < end_ts]
+        pr = [p for ts_, p in prices[top] if start_ts <= ts_ < end_ts]
         eth_usd = {"pool_id": top, "currency0": ref_pools[top][0], "currency1": ref_pools[top][1], "n_swaps_used": len(pr),
                    "median_price_usd_per_eth": statistics.median(pr) if pr else None,
                    "window_eth_volume_incl_through_head": top_vol,
@@ -277,24 +359,22 @@ def main():
 
     # ---- 4. ModifyLiquidity
     t = time.time()
-    MOD_FIELDS = {"log": ["block_number", "log_index", "transaction_hash", "data", "topic1"], "transaction": ["hash", "from"], "block": ["number", "timestamp"]}
+    pools_sorted = sorted(pools)
     def mod_chunk(r):
         out = []
-        sel = {"address": [PM], "topics": [[T_MOD]]}
-        if a.swap_mode == "filter":
-            sel["topics"].append(sorted(pools))
-        for d in hs_paginate(r[0], r[1], sel, MOD_FIELDS, "ModifyLiquidity"):
-            for l, tx, blk in parse_entries([d]):
-                pid = l["topic1"].lower()
+        for logs, txs, blks in hs_client_pages(r[0], r[1], [[T_MOD], pools_sorted], "ModifyLiquidity",
+                                               ["BLOCK_NUMBER", "TRANSACTION_HASH", "DATA", "TOPIC1"], tx_fields=("HASH", "FROM")):
+            for l in logs:
+                pid = l.topics[1].lower()
                 if pid not in pools: continue
-                w = words(l["data"])
-                delta = sw(w[2])
-                out.append((pid, l["block_number"], blk["timestamp"] if blk else None, l["transaction_hash"], tx["from"].lower() if tx else None,
-                            sw(w[0]), sw(w[1]), delta))
+                w = words(l.data)
+                tx = txs.get(l.transaction_hash)
+                out.append((pid, l.block_number, T(blks[l.block_number].timestamp), l.transaction_hash, tx.from_.lower() if tx else None,
+                            sw(w[0]), sw(w[1]), sw(w[2])))
         return out
     mods = []
     with ThreadPoolExecutor(a.workers) as ex:
-        for res in ex.map(mod_chunk, split_ranges(b_start, head + 1, a.chunk)):
+        for res in ex.map(chunk_cached("modc", mod_chunk), split_ranges(b_start, head + 1, a.scan_chunk)):
             mods.extend(res)
     STATS["ModifyLiquidity"]["wall_seconds"] = time.time() - t
     print("modify events for pools", len(mods), "wall", round(time.time() - t, 1), flush=True)
@@ -326,7 +406,7 @@ def main():
         r = dict(p)
         r.update(ts_iso=ts_iso(p["init_ts"]), n_swaps=e[0] if e else 0, quote_unit=qunit, quote_volume=qv if (p["quote"] != "OTHER") else "",
                  eth_side_volume_eth=eth_vol if eth_vol is not None else "", usdc_volume=usdc_vol if usdc_vol is not None else "",
-                 first_swap_ts=blkts.get(e[3], "") if e else "", last_swap_ts=blkts.get(e[4], "") if e else "",
+                 first_swap_ts=e[3] if e else "", last_swap_ts=e[4] if e else "",
                  n_modify_events=all_mod[pid], n_positive_modify=pos_mod[pid], n_negative_modify=neg_mod[pid],
                  n_pos_modify_noncreator=len(nc_by_pool[pid]), n_distinct_noncreator_addrs=len(set(nc_by_pool[pid])),
                  n_pos_noncreator_same_tx_as_init=same_tx[pid])
@@ -364,7 +444,7 @@ def main():
                           n_ge20_swaps=sum(r["n_swaps"] >= 20 for r in rs), share_ge20_swaps=round(sum(r["n_swaps"] >= 20 for r in rs) / len(rs), 4),
                           total_swaps=sum(r["n_swaps"] for r in rs),
                           eth_side_volume_eth=sum(r["eth_side_volume_eth"] or 0 for r in rs), usdc_volume=sum(r["usdc_volume"] or 0 for r in rs),
-                          fee_type=ftype, static_fees=";".join(map(str, sorted(fees))), n_dynamic=ndyn,
+                          fee_type=ftype, n_distinct_static_fees=len(fees), top_static_fees=";".join("%d(x%d)" % (f, c) for f, c in sorted(Counter(r["fee"] for r in rs if not r["dynamic_fee"]).items(), key=lambda kv: -kv[1])[:5]), n_dynamic=ndyn,
                           n_pools_noncreator_pos_liq=npool_nc, n_distinct_noncreator_addrs=len(ncaddrs)))
     hrows.sort(key=lambda r: (-r["n_pools"], r["hooks"]))
     wcsv("hooks_7d.csv", list(hrows[0].keys()), hrows)
@@ -372,6 +452,17 @@ def main():
     # ---- timing & meta
     for k, s in STATS.items():
         for f in ("req_seconds", "wall_seconds"): s[f] = round(s[f], 2)
+    # wall time of cached stages: span of cache-file mtimes (first finished chunk .. last finished chunk; lower bound, excludes first chunk's duration)
+    import glob
+    spans = {}
+    for kind in ("init", "ref", "swapc", "modc"):
+        mt = [os.path.getmtime(f) for f in glob.glob(os.path.join(CACHE, kind + "_*.pkl"))]
+        if mt: spans[kind] = {"n_chunks": len(mt), "mtime_span_seconds": round(max(mt) - min(mt), 1)}
+    meta["observed_wall_from_cache_mtimes"] = spans
+    meta["timing_notes"] = ("Rate limit observed on HyperSync: 15000 units / 60 s window, flat cost 1000 per request => max 15 requests/min regardless of size. "
+                            "JSON HTTP returns ~1000 logs/response; the Arrow client (hypersync python) returned ~5000 logs/response, so it is used for Swap/ModifyLiquidity. "
+                            "Stats for stages loaded from cache are replayed from the original run; wall_seconds of replayed stages are ~0 (see observed_wall_from_cache_mtimes). "
+                            "bytes_decoded for the Arrow client is an estimate (data hex + topics/hashes), bytes_wire not measured (0).")
     meta["timing_per_query_type"] = STATS
     meta["total_wall_seconds"] = round(time.time() - T0, 1)
     meta["totals"] = dict(n_pools=len(rows), duplicates_skipped=dup, by_quote=dict(quote_counts), n_pools_with_swaps=sum(r["n_swaps"] > 0 for r in rows),
