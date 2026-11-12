@@ -1,0 +1,8 @@
+step,adds,pools,addresses,addresses_ge20_pools
+0 positive ModifyLiquidity <=600 s after Initialize (selected pools),176019,34630,9429,386
+1 not in the Initialize tx,32508,4635,2167,287
+"2 sender is not a hook / known launchpad contract (hook reinvest, locker, factory)",2509,1243,373,13
+3 tx.to is not a known launchpad / shared factory contract,2508,1242,372,13
+4 tx.from/sender/tx.to do not match the pool's Initialize tx.from / (non-generic) tx.to,1155,292,177,6
+5 not an ERC-4337 bundler tx (tx.to = EntryPoint),1150,288,173,6
+6 address is the pool creator in < 50% of its early-add pools,1080,265,155,6
