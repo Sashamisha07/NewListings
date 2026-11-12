@@ -259,16 +259,18 @@ class TickMap:
         i = bisect.bisect_right(self.ticks, tick)
         return sum(self.net[t] for t in self.ticks[:i])
 
-    def swap_exact_in(self, s, tick, L, amt, z41, fee, max_steps=100000):
-        """exact-in swap through the map. Returns (s_end, amount_in_used, amount_out, fee_paid, filled(bool), L_end)."""
-        rem = amt; out = 0; feep = 0
+    def swap_exact_in(self, s, tick, L, amt, z41, fee, ours=None, pdir=0, max_steps=200000):
+        """exact-in swap through the map (v4 Pool.swap loop, exact-input). ours=(tl,tu,Lo) -> also returns our LP-fee
+        share (input-token raw, float) on steps where our position is in range (Lo is part of L in the map).
+        Returns (s_end, amount_in_used, amount_out, fee_paid, filled(bool), L_end, tick_end, our_fee)."""
+        rem = amt; out = 0; feep = 0; of = 0.0
         for _ in range(max_steps):
-            if rem <= 0: return s, amt, out, feep, True, L
+            if rem <= 0: return s, amt, out, feep, True, L, tick, of
             if z41:
                 i = bisect.bisect_right(self.ticks, tick) - 1
                 nt = self.ticks[i] if i >= 0 else None
                 target = sqrt_at_tick(nt) if nt is not None else MIN_SQRT
-                if nt is not None and target >= s:  # current price exactly on tick nt: liquidity already crossed? cross it
+                if nt is not None and target >= s:  # price exactly on initialized tick nt (tick==nt): cross it first
                     L -= self.net[nt]; tick = nt - 1
                     continue
             else:
@@ -276,14 +278,17 @@ class TickMap:
                 nt = self.ticks[i] if i < len(self.ticks) else None
                 target = sqrt_at_tick(nt) if nt is not None else MAX_SQRT
             if L == 0:
-                if nt is None: return s, amt - rem, out, feep, False, L
+                if nt is None: return s, amt - rem, out, feep, False, L, tick, of
                 s = target
             else:
                 s2, ain, aout, f = swap_step(s, target, L, rem, fee)
+                if ours is not None and ours[0] <= tick < ours[1] and f > 0:
+                    lpf = f - ((ain + f) * pdir // 10 ** 6 if pdir else 0)
+                    of += max(lpf, 0) * ours[2] / L
                 rem -= ain + f; out += aout; feep += f; s = s2
                 if s != target:
-                    return s, amt, out, feep, True, L
-                if nt is None: return s, amt - rem, out, feep, rem <= 0, L
+                    return s, amt, out, feep, True, L, tick_at_sqrt(s), of
+                if nt is None: return s, amt - rem, out, feep, rem <= 0, L, tick, of
             # crossed tick nt
             if z41:
                 L -= self.net[nt]; tick = nt - 1
@@ -453,7 +458,7 @@ def path_fee(s0, s1, z41, swf, pdir, Lo, sa, sb, tm):
     return fee, pool_in
 
 
-def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
+def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False, mode="hist"):
     """grid: list of (N, K, thr_tuple). returns list of rows (one per N,K,thr) and diagnostics."""
     ctx = Ctx(r)
     swaps, mods, pf = ev
@@ -495,7 +500,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
         stake = int(200e6) if ctx.qunit == "USDC" else int(STAKE_USD / eth_e * 1e18)
         z_buy = ctx.buy_z41()
         swf_b, lp_b, fsrc_b = trade_fee(ctx, swaps, pf, T, z_buy)
-        common = dict(base, N=N, entry_ts=T, stake_quote=stake / 10 ** ctx.qdec, eth_usd_entry=eth_e, L_map_vs_swap_match=(Lsw is None or Lsw == L),
+        common = dict(base, N=N, entry_ts=T, stake_quote=stake / 10 ** ctx.qdec, eth_usd_entry=eth_e, 
                       buy_fee_pips=swf_b, buy_fee_source=fsrc_b)
         Vq = 2 * (L * Q96 / s if ctx.qside == 0 else L * s / Q96)
         big = stake > 0.1 * Vq
@@ -507,7 +512,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
             continue
         hc_in = hook_cut(ctx, lp_b, T, "in"); hc_out = hook_cut(ctx, lp_b, T, "out")
         amt_in = stake - int(stake * hc_in)
-        s_post, used, tok_out, fee_paid, filled, _ = tm.swap_exact_in(s, tick, L, amt_in, z_buy, swf_b)
+        s_post, used, tok_out, fee_paid, filled, _, tick_post, _ = tm.swap_exact_in(s, tick, L, amt_in, z_buy, swf_b)
         tok_recv = tok_out - int(tok_out * hc_out)
         common.update(big_vs_liq=big, active_L_entry=L, quote_value_virtual_reserves=Vq / 10 ** ctx.qdec, P_before=P_before,
                       lp_fee_pips_buy=lp_b, hook_fee_buy_frac=hc_in + hc_out)
@@ -543,7 +548,11 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
                 continue
             # ---- replay after entry (fresh copy of map state at entry)
             tmr = TickMap(); tmr.net = dict(tm.net); tmr.ticks = list(tm.ticks)
-            ss, stk = s, tick
+            if mode == "hist":
+                ss, stk = s, tick          # historical path continues from the pre-buy state
+            else:
+                ss, stk = s_post, tick_post  # re-simulation: pool state includes our buy and our position
+                tmr.modify(tl, tu, Lo)
             fee_q = 0.0; fee_t = 0.0  # raw
             fts, fval = [], []  # fee events (time, quote value raw)
             cum = [0.0]
@@ -563,11 +572,13 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
                 swf_s, lp_s, fsrc_s = trade_fee(ctx, swaps, pf, t_x, not z_buy)
                 if swf_s is None: swf_s, lp_s, fsrc_s = swf_b, lp_b, fsrc_b + "(buy_fee_reused)"
                 proceeds = 0; sold_ok = True
+                if mode != "hist": tm_.modify(tl, tu, -Lo)
                 if tok_sell > 0:
                     Lx = tm_.active_L(stk_)
-                    _, used_, outq, _, filled_, _ = tm_.swap_exact_in(ss_, stk_, Lx, tok_sell, not z_buy, swf_s)
+                    _, used_, outq, _, filled_, _, _, _ = tm_.swap_exact_in(ss_, stk_, Lx, tok_sell, not z_buy, swf_s)
                     proceeds = outq - int(outq * hook_cut(ctx, lp_s, t_x, "out"))
                     sold_ok = filled_
+                if mode != "hist": tm_.modify(tl, tu, Lo)
                 g_out, bf_out = gas_wei(t_x, ("burn", "sell"))
                 gas_tot = gas_in + g_out  # wei
                 eth_x = eu(t_x)
@@ -587,7 +598,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
                                      gas_quote=gas_q / 10 ** ctx.qdec, gas_wei=gas_tot, base_fee_entry=bf_in, base_fee_exit=bf_out,
                                      result_quote=res / 10 ** ctx.qdec, result_pct=100 * res / stake,
                                      result_usd=(res / 10 ** ctx.qdec) * (eth_e if ctx.qunit == "ETH" else 1.0),
-                                     n_swaps_in_range=n_sw_in, eth_usd_exit=eth_x)
+                                     n_swaps_in_range=n_sw_in, eth_usd_exit=eth_x, mode=mode)
                     open_thr.remove(th)
 
             def check_between(a, b):
@@ -618,7 +629,14 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
                     else:
                         post = int(e[6]); a0 = int(e[4]); z41 = a0 < 0
                         swf = int(e[9]); pdv = pdir_at(pf, e[0], e[1], z41)
-                        f, pin = path_fee(ss, post, z41, swf, pdv, Lo, sa, sb, tmr)
+                        if mode == "hist":
+                            f, pin = path_fee(ss, post, z41, swf, pdv, Lo, sa, sb, tmr)
+                        else:
+                            gross = -a0 if z41 else -int(e[5])
+                            if gross > 0:
+                                post, _, _, _, _, _, ptick, f = tmr.swap_exact_in(ss, stk, tmr.active_L(stk), gross, z41, swf, ours=(tl, tu, Lo), pdir=pdv)
+                            else:
+                                post, ptick, f = ss, stk, 0.0
                         if f > 0:
                             n_sw_in += 1
                             is_quote = (z41 and ctx.qside == 0) or ((not z41) and ctx.qside == 1)
@@ -626,7 +644,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False):
                             else: fee_t += f; v = ctx.tok_to_quote_raw(f, post)
                             fts.append(te); fval.append(v); cum.append(cum[-1] + v)
                             if trace: fee_rows.append((te, "q" if is_quote else "t", f, v, ctx.P(post)))
-                        ss, stk = post, int(e[8])
+                        ss, stk = (post, int(e[8])) if mode == "hist" else (post, ptick)
                         if above(ss):
                             do_exit("A", te, ss, stk, tmr, list(open_thr)); break
                         if te >= age_mark:
@@ -727,7 +745,7 @@ PER_POOL_COLS = ["pool_id", "group", "half", "quote", "N", "K", "threshold", "st
                  "exit_rule", "exit_ts", "hold_s", "P_exit", "fees_quote", "fees_token", "fees_token_value_at_exit_mid", "token_sold_via_range_quote",
                  "final_sell_tokens", "final_sell_proceeds", "sell_filled", "gas_quote", "result_quote", "result_pct", "result_usd", "sellable",
                  "n_sellers_1h", "buy_fee_pips", "buy_fee_source", "sell_fee_pips", "sell_fee_source", "hook_fee_buy_frac", "rehype_assumed",
-                 "rehype_evidence", "n_swaps_in_range", "L_map_vs_swap_match", "eth_usd_entry"]
+                 "rehype_evidence", "n_swaps_in_range", "eth_usd_entry"]
 
 
 def write_per_pool(df, half):
