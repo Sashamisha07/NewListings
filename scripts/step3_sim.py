@@ -395,15 +395,19 @@ def trade_fee(ctx, swaps, pf, ts, z41):
             return swf, lp, "observed_%s_%s" % (lab, "next" if after else "prev")
     if ctx.group == "zora_0469": return 10000, 10000, "default_zora_1pct"
     if ctx.group == "doppler_bdf9": return 7000, 7000, "default_doppler_0.7pct"
+    if ctx.group == "clanker_v41": return 10000, 10000, "default_clanker_1pct_assumed"
     return None, None, "unknown"
 
 
 def hook_cut(ctx, lp, ts, side):
-    """extra hook fee as fraction. side='in' for buys (clanker takes from input), 'out' for output cuts."""
+    """extra hook fee (fraction) on OUR exact-in trades.
+    side='buy_in'  : cut of the quote input of a buy   (Clanker: specified input reduced by amountIn*p/(1+p))
+    side='buy_out' : cut of the token output of a buy  (Doppler Rehype: fee on unspecified = output)
+    side='sell_out': cut of the quote output of a sell (Clanker: amountOut*p; Doppler Rehype: output*fee)"""
     if ctx.group == "clanker_v41":
         p = 0.2 * lp / 1e6
-        return p / (1 + p) if side == "in" else p
-    if ctx.group == "doppler_bdf9" and ctx.fee_key == DYN and side == "out":
+        return p / (1 + p) if side == "buy_in" else p if side == "sell_out" else 0.0
+    if ctx.group == "doppler_bdf9" and ctx.fee_key == DYN and side in ("buy_out", "sell_out"):
         tau = ts - ctx.init_ts
         return 0.8 - (0.8 - 0.0105) * tau / 14 if tau < 14 else 0.0105
     return 0.0
@@ -510,7 +514,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False, mode="hist"):
                 if N_ != N: continue
                 for th in thrs: out.append(dict(common, K=K, threshold=th, status="excluded_fee_unknown"))
             continue
-        hc_in = hook_cut(ctx, lp_b, T, "in"); hc_out = hook_cut(ctx, lp_b, T, "out")
+        hc_in = hook_cut(ctx, lp_b, T, "buy_in"); hc_out = hook_cut(ctx, lp_b, T, "buy_out")
         amt_in = stake - int(stake * hc_in)
         s_post, used, tok_out, fee_paid, filled, _, tick_post, _ = tm.swap_exact_in(s, tick, L, amt_in, z_buy, swf_b)
         tok_recv = tok_out - int(tok_out * hc_out)
@@ -576,7 +580,7 @@ def sim_pool(r, ev, grid, gas, bfee, ethusd, trace=False, mode="hist"):
                 if tok_sell > 0:
                     Lx = tm_.active_L(stk_)
                     _, used_, outq, _, filled_, _, _, _ = tm_.swap_exact_in(ss_, stk_, Lx, tok_sell, not z_buy, swf_s)
-                    proceeds = outq - int(outq * hook_cut(ctx, lp_s, t_x, "out"))
+                    proceeds = outq - int(outq * hook_cut(ctx, lp_s, t_x, "sell_out"))
                     sold_ok = filled_
                 if mode != "hist": tm_.modify(tl, tu, Lo)
                 g_out, bf_out = gas_wei(t_x, ("burn", "sell"))
@@ -686,13 +690,13 @@ def grid_for(group, chosen=None):
 def _work(pid):
     r = _G["rows"][pid]
     try:
-        return sim_pool(r, _G["ev"][pid], _G["grid"][r["group"]], _G["gas"], _G["bfee"], _G["ethusd"])
+        return sim_pool(r, _G["ev"][pid], _G["grid"][r["group"]], _G["gas"], _G["bfee"], _G["ethusd"], mode=_G["mode"])
     except Exception as ex:
         import traceback
-        return [dict(pool_id=pid, group=r["group"], status="error:" + repr(ex)[:200], tb=traceback.format_exc()[-500:])]
+        return [dict(pool_id=pid, group=r["group"], status="error:" + repr(ex)[:200], tb=traceback.format_exc()[-800:])]
 
 
-def run_half(half, chosen=None, limit=None):
+def run_half(half, mode, chosen=None, limit=None):
     from multiprocessing import Pool
     P = pools_table()
     H = P[P.half == half]
@@ -701,67 +705,205 @@ def run_half(half, chosen=None, limit=None):
     _G["ev"] = pickle.load(open(os.path.join(CACHE, "ev_%s.pkl" % half), "rb"))
     _G["grid"] = {g: grid_for(g, chosen) for g in P.group.unique()}
     _G["gas"] = gas_params(); _G["bfee"] = pickle.load(open(os.path.join(CACHE, "basefee.pkl"), "rb")); _G["ethusd"] = load_ethusd()
+    _G["mode"] = mode
     ids = list(_G["rows"])
     if limit: ids = ids[:limit]
     rows = []; t0 = time.time()
     with Pool(4) as pool:
-        for k, res in enumerate(pool.imap_unordered(_work, ids, chunksize=8)):
+        for k, res in enumerate(pool.imap_unordered(_work, ids, chunksize=16)):
             rows += res
-            if k % 1000 == 0: print(half, k, len(ids), round(time.time() - t0), flush=True)
+            if k % 2000 == 0: print(half, mode, k, len(ids), round(time.time() - t0), flush=True)
     df = pd.DataFrame(rows)
-    df["half"] = half
+    df["half"] = half; df["mode"] = mode
+    for c in ("L_ours", "active_L_entry", "gas_wei"):
+        if c in df.columns: df[c] = df[c].map(lambda v: "" if v is None or (isinstance(v, float) and v != v) else str(v))
     ex = H[H.excl != ""][["pool_id", "group", "excl"]]
     return df, ex
 
 
-def stage_train(limit=None):
-    df, ex = run_half("train", limit=limit)
-    df.to_parquet(os.path.join(CACHE, "train_all.parquet"))
-    ex.to_csv(os.path.join(OUT, "excluded_pools_train.csv"), index=False)
-    print(df.status.value_counts())
+def grid_table(df, ex):
     rows = []
-    for (g, N, K, th), x in df[df.status != ""].groupby(["group", "N", "K", "threshold"]):
+    for (g, N, K, th), x in df.groupby(["group", "N", "K", "threshold"]):
         e = x[x.status == "entered"]
-        rows.append(dict(group=g, N=N, K=K, threshold=th, n_pools=len(x), n_entered=len(e),
+        rows.append(dict(group=g, N=int(N), K=int(K), threshold=th, n_pools_simulated=len(x), n_entered=len(e),
                          n_not_enterable=int(x.status.str.startswith("not_enterable").sum()),
                          n_excluded_fee_unknown=int((x.status == "excluded_fee_unknown").sum()),
                          n_error=int(x.status.str.startswith("error").sum()),
+                         n_excluded_pre_sim=int((ex.group == g).sum()),
                          sum_pct=e.result_pct.sum(), mean_pct=e.result_pct.mean(), median_pct=e.result_pct.median(),
                          share_pos=(e.result_pct > 0).mean(), sum_usd=e.result_usd.sum(), n_big_vs_liq=int(e.big_vs_liq.sum()),
-                         n_exit_A=int((e.exit_rule == "A").sum()), n_exit_B=int((e.exit_rule == "B").sum()), n_exit_C=int((e.exit_rule == "C").sum()),
-                         n_excluded_pre_sim=int((ex.group == g).sum())))
-    G = pd.DataFrame(rows)
-    G.to_csv(os.path.join(OUT, "train_grid.csv"), index=False)
-    best = G.loc[G.groupby("group").mean_pct.idxmax()]
-    chosen = {r.group: (int(r.N), int(r.K), float(r.threshold)) for r in best.itertuples()}
-    json.dump(chosen, open(os.path.join(OUT, "chosen_params.json"), "w"), indent=1)
-    print(G.to_string()); print("chosen", chosen)
-    keep = [df[(df.group == g) & (df.N == c[0]) & (df.K == c[1]) & (df.threshold == c[2])] for g, c in chosen.items()]
-    write_per_pool(pd.concat(keep), "train")
+                         n_exit_A=int((e.exit_rule == "A").sum()), n_exit_B=int((e.exit_rule == "B").sum()), n_exit_C=int((e.exit_rule == "C").sum())))
+    return pd.DataFrame(rows)
 
 
-PER_POOL_COLS = ["pool_id", "group", "half", "quote", "N", "K", "threshold", "status", "entry_ts", "stake_quote", "avg_exec_price", "P_before",
-                 "P_entry", "buy_impact_pct", "big_vs_liq", "quote_value_virtual_reserves", "range_lo_mult", "range_hi_mult", "range_flag",
-                 "exit_rule", "exit_ts", "hold_s", "P_exit", "fees_quote", "fees_token", "fees_token_value_at_exit_mid", "token_sold_via_range_quote",
-                 "final_sell_tokens", "final_sell_proceeds", "sell_filled", "gas_quote", "result_quote", "result_pct", "result_usd", "sellable",
-                 "n_sellers_1h", "buy_fee_pips", "buy_fee_source", "sell_fee_pips", "sell_fee_source", "hook_fee_buy_frac", "rehype_assumed",
-                 "rehype_evidence", "n_swaps_in_range", "eth_usd_entry"]
+def stage_train(limit=None):
+    chosen_all = {}
+    for mode in ("hist", "resim"):
+        df, ex = run_half("train", mode, limit=limit)
+        errs = df[df.status.str.startswith("error")]
+        if len(errs): print("ERRORS", len(errs)); print(errs.head(3).to_dict("records"))
+        df.to_parquet(os.path.join(CACHE, "train_all_%s.parquet" % mode))
+        ex.to_csv(os.path.join(OUT, "excluded_pools_train.csv"), index=False)
+        print(mode, df.groupby(["group", "status"]).size().to_string())
+        G = grid_table(df, ex)
+        G.to_csv(os.path.join(OUT, "train_grid.csv" if mode == "hist" else "train_grid_resim.csv"), index=False)
+        Gs = G.sort_values(["group", "N", "K", "threshold"])
+        best = Gs.loc[Gs.groupby("group").mean_pct.idxmax()]   # ties: first in ascending (N,K,thr) order
+        chosen = {r.group: (int(r.N), int(r.K), float(r.threshold)) for r in best.itertuples()}
+        chosen_all[mode] = chosen
+        print(G.to_string()); print("chosen", mode, chosen, flush=True)
+        keep = [df[(df.group == g) & (df.N == c[0]) & (df.K == c[1]) & (df.threshold == c[2])] for g, c in chosen.items()]
+        write_per_pool(pd.concat(keep), "train" if mode == "hist" else "train_resim")
+    json.dump(chosen_all, open(os.path.join(OUT, "chosen_params.json"), "w"), indent=1)
 
 
-def write_per_pool(df, half):
+PER_POOL_COLS = ["pool_id", "group", "half", "mode", "quote", "N", "K", "threshold", "status", "entry_ts", "stake_quote", "avg_exec_price", "P_before",
+                 "P_entry", "tokens_bought", "buy_impact_pct", "big_vs_liq", "quote_value_virtual_reserves", "range_lo_mult", "range_hi_mult", "range_flag",
+                 "exit_rule", "exit_ts", "hold_s", "P_exit", "fees_quote", "fees_token", "fees_token_value_at_exit_mid", "fees_total_quote_approx",
+                 "token_sold_via_range_quote", "token_left_in_position", "final_sell_tokens", "final_sell_proceeds", "sell_filled", "gas_quote", "result_quote", "result_pct",
+                 "result_usd", "sellable", "n_sellers_1h", "buy_fee_pips", "buy_fee_source", "sell_fee_pips", "sell_fee_source", "hook_fee_buy_frac",
+                 "rehype_assumed", "rehype_evidence", "n_swaps_in_range", "eth_usd_entry"]
+
+
+def write_per_pool(df, tag):
     cols = [c for c in PER_POOL_COLS if c in df.columns]
-    df[cols].sort_values(["group", "result_pct"], ascending=[True, False]).to_csv(os.path.join(OUT, "per_pool_%s.csv" % half), index=False)
+    df[cols].sort_values(["group", "result_pct"], ascending=[True, False]).to_csv(os.path.join(OUT, "per_pool_%s.csv" % tag), index=False)
 
 
 def stage_test():
-    chosen = {k: tuple(v) for k, v in json.load(open(os.path.join(OUT, "chosen_params.json"))).items()}
-    f = os.path.join(CACHE, "test_all.parquet")
-    if os.path.exists(f): raise SystemExit("test already computed once; refusing to recompute (delete cache explicitly if intended)")
-    df, ex = run_half("test", chosen=chosen)
-    df.to_parquet(f)
-    ex.to_csv(os.path.join(OUT, "excluded_pools_test.csv"), index=False)
-    print(df.status.value_counts())
-    write_per_pool(df, "test")
+    ch = json.load(open(os.path.join(OUT, "chosen_params.json")))
+    for mode in ("hist", "resim"):
+        chosen = {k: tuple(v) for k, v in ch[mode].items()}
+        f = os.path.join(CACHE, "test_all_%s.parquet" % mode)
+        if os.path.exists(f): raise SystemExit("test already computed once; refusing to recompute")
+        df, ex = run_half("test", mode, chosen=chosen)
+        df.to_parquet(f)
+        ex.to_csv(os.path.join(OUT, "excluded_pools_test.csv"), index=False)
+        print(mode, df.groupby(["group", "status"]).size().to_string(), flush=True)
+        write_per_pool(df, "test" if mode == "hist" else "test_resim")
+
+
+def stage_summary():
+    rows = []
+    for mode, tags in (("hist", ("train", "test")), ("resim", ("train_resim", "test_resim"))):
+        for tag in tags:
+            f = os.path.join(OUT, "per_pool_%s.csv" % tag)
+            if not os.path.exists(f): continue
+            d = pd.read_csv(f, low_memory=False)
+            half = tag.split("_")[0]
+            ex = pd.read_csv(os.path.join(OUT, "excluded_pools_%s.csv" % half))
+            for g, x in d.groupby("group"):
+                e = x[x.status == "entered"]
+                filt = {"all": e, "sellable_only": e[e.sellable == True], "excl_big_vs_liq": e[e.big_vs_liq == False],
+                        "sellable_and_excl_big": e[(e.sellable == True) & (e.big_vs_liq == False)],
+                        "excl_buy_impact_gt_100pct(extra)": e[e.buy_impact_pct <= 100]}
+                for fn, y in filt.items():
+                    top = y.sort_values("result_usd", ascending=False).head(5)
+                    rest = y.drop(top.index)
+                    rows.append(dict(mode=mode, half=half, group=g, N=int(x.N.iloc[0]), K=int(x.K.iloc[0]), threshold=x.threshold.iloc[0], filter=fn,
+                                     n_pools_in_half=len(x) + int((ex.group == g).sum()), n_excluded_pre_sim=int((ex.group == g).sum()),
+                                     n_not_enterable=int(x.status.str.startswith("not_enterable").sum()),
+                                     n_other_status=int((~x.status.str.startswith("not_enterable") & (x.status != "entered")).sum()),
+                                     n_entered_in_filter=len(y), sum_usd=y.result_usd.sum(), sum_pct_of_stakes=y.result_pct.sum(),
+                                     mean_pct=y.result_pct.mean(), median_pct=y.result_pct.median(), share_profit=(y.result_pct > 0).mean(),
+                                     n_exit_A=int((y.exit_rule == "A").sum()), n_exit_B=int((y.exit_rule == "B").sum()), n_exit_C=int((y.exit_rule == "C").sum()),
+                                     top5_sum_usd=top.result_usd.sum(), top5_share_of_sum=(top.result_usd.sum() / y.result_usd.sum()) if y.result_usd.sum() else np.nan,
+                                     sum_usd_without_top5=rest.result_usd.sum(), mean_pct_without_top5=rest.result_pct.mean(),
+                                     NEGATIVE_WITHOUT_TOP5=bool(rest.result_usd.sum() < 0), top5_pool_ids=";".join(top.pool_id)))
+    S_ = pd.DataFrame(rows)
+    S_.to_csv(os.path.join(OUT, "summary.csv"), index=False)
+    pd.set_option("display.width", 250)
+    print(S_[S_["filter"].isin(["all", "sellable_only", "excl_big_vs_liq"])].drop(columns=["top5_pool_ids"]).to_string())
+
+
+def stage_sanity():
+    out = []
+    def pr(*a):
+        line = " ".join(str(x) for x in a); print(line, flush=True); out.append(line)
+    P = pools_table(); ok = P[P.excl == ""].set_index("pool_id", drop=False)
+    ev = pickle.load(open(os.path.join(CACHE, "ev_train.pkl"), "rb"))
+    eu = load_ethusd()
+    # ---- (0) map active liquidity vs Swap.liquidity over every swap of every train pool (cut window)
+    n = bad = 0
+    for pid, (sw, ml, pf) in ev.items():
+        evs = sorted([(e[0], e[1], 1, e) for e in sw] + [(e[0], e[1], 0, e) for e in ml], key=lambda z: (z[0], z[1]))
+        tm = TickMap()
+        for b, l, k, e in evs:
+            if k == 0: tm.modify(int(e[4]), int(e[5]), int(e[6]))
+            else:
+                n += 1; bad += tm.active_L(int(e[8])) != int(e[7])
+    pr("(0) tick-map active L == Swap.liquidity: %d of %d train swaps (mismatch %d)" % (n - bad, n, bad))
+    # ---- (1) buy math vs historical buys: re-execute historical buys exact-in from the reconstructed pre-swap state
+    rnd = random.Random(11)
+    def replay_check(pid, max_checks=None, want_size=None, near_ts=None):
+        r = ok.loc[pid]; ctx = Ctx(r.to_dict()); sw, ml, pf = ev[pid]
+        evs = sorted([(e[0], e[1], 1, e) for e in sw] + [(e[0], e[1], 0, e) for e in ml], key=lambda z: (z[0], z[1]))
+        tm = TickMap(); s, tick = ctx.s0, ctx.tick0; res = []
+        for b, l, k, e in evs:
+            if k == 0: tm.modify(int(e[4]), int(e[5]), int(e[6])); continue
+            a0, a1 = int(e[4]), int(e[5]); z41 = a0 < 0
+            is_buy = (z41 == ctx.buy_z41())
+            gin = -a0 if z41 else -a1; gout = a1 if z41 else a0
+            if is_buy and gin > 0 and not (ctx.group == "zora_0469" and e[3] == ZORA_HOOK):
+                s2, used, outp, feep, filled, _, t2, _ = tm.swap_exact_in(s, tick, tm.active_L(tick), gin, z41, int(e[9]))
+                res.append(dict(pool=pid, group=ctx.group, ts=e[2], dt_init=e[2] - ctx.init_ts, quote_in=gin / 10 ** ctx.qdec,
+                                usd_in=gin / 10 ** ctx.qdec * (eu.get(e[2] // 3600 * 3600) if ctx.qunit == "ETH" else 1),
+                                out_sim=outp, out_actual=gout, s_sim=s2, s_actual=int(e[6]),
+                                impact_sim_pct=100 * (ctx.P(s2) / ctx.P(s) - 1), impact_actual_pct=100 * (ctx.P(int(e[6])) / ctx.P(s) - 1)))
+            s, tick = int(e[6]), int(e[8])
+        return res
+    allr = []
+    for g in ("no_hook", "doppler_bdf9", "zora_0469", "clanker_v41"):
+        ids = [p for p in ok[(ok.group == g) & (ok.half == "train")].pool_id if len(ev[p][0]) >= 20]
+        for pid in rnd.sample(ids, min(60, len(ids))): allr += replay_check(pid)
+    R = pd.DataFrame(allr)
+    R["out_rel_err"] = (R.out_sim - R.out_actual) / R.out_actual.where(R.out_actual != 0)
+    R["exact_out"] = R.out_sim == R.out_actual
+    R["exact_s"] = R.s_sim == R.s_actual
+    pr("(1a) historical buys re-executed exact-in from reconstructed state (240 random train pools with >=20 swaps):")
+    pr(R.groupby("group").agg(n=("exact_out", "size"), share_out_exact=("exact_out", "mean"), share_sqrtP_exact=("exact_s", "mean"),
+                              med_abs_rel_err=("out_rel_err", lambda x: x.abs().median()), p99_abs_rel_err=("out_rel_err", lambda x: x.abs().quantile(.99))).to_string())
+    pr("    note: clanker buys: Swap amounts are pool-level (after the hook's 20% protocol fee taken from input), so pool math is checked;"
+       " exact-out swaps re-executed as exact-in can differ by rounding.")
+    # two concrete pools: historical buy of size closest to $200 near T_init+120s
+    for g in ("no_hook", "doppler_bdf9", "zora_0469", "clanker_v41"):
+        sub = R[(R.group == g) & R.dt_init.between(30, 3600)].copy(); sub["score"] = (np.log(sub.usd_in.clip(lower=1e-9) / 200)).abs() + (sub.dt_init - 120).abs() / 3600
+        x = sub.sort_values("score").iloc[0]
+        pr("(1b) %s pool %s buy at T_init+%ds: quote_in=%.6g (USD %.1f) | sim out=%d actual out=%d | impact sim %.6f%% actual %.6f%% | sqrtP exact %s"
+           % (g, x.pool, x.dt_init, x.quote_in, x.usd_in, x.out_sim, x.out_actual, x.impact_sim_pct, x.impact_actual_pct, x.exact_s))
+    # ---- (3) gas sample
+    gs = pd.read_csv(os.path.join(OUT, "gas_sample.csv"))
+    pr("(3) gas sample (clean txs):")
+    pr(gs[gs.clean].groupby("kind").agg(n=("gas_used", "size"), gas_p10=("gas_used", lambda x: x.quantile(.1)), gas_median=("gas_used", "median"),
+                                       gas_p90=("gas_used", lambda x: x.quantile(.9)), l1_fee_median_wei=("l1_fee", "median"),
+                                       l1_fee_p90_wei=("l1_fee", lambda x: x.quantile(.9)), priority_median_wei=("priority", "median"),
+                                       base_fee_median_wei=("base_fee", "median")).to_string())
+    pr("    dropped (not clean):", gs[~gs.clean].groupby("kind").size().to_dict())
+    pr("    params used:", json.dumps(gas_params()))
+    # ---- (2) hand trace one pool (chosen params, hist mode) with nonzero fees
+    ch = json.load(open(os.path.join(OUT, "chosen_params.json")))["hist"]
+    pp = pd.read_csv(os.path.join(OUT, "per_pool_train.csv"), low_memory=False)
+    cand = pp[(pp.status == "entered") & (pp.fees_quote > 0) & (pp.n_swaps_in_range.between(2, 12)) & (pp.sell_filled == True)
+              & (pp.buy_impact_pct < 20)]
+    pick = cand.sort_values("n_swaps_in_range").iloc[len(cand) // 2] if len(cand) else pp[pp.status == "entered"].iloc[0]
+    pid = pick.pool_id; r = ok.loc[pid].to_dict(); N, K, th = ch[r["group"]]
+    gas = gas_params(); bf = pickle.load(open(os.path.join(CACHE, "basefee.pkl"), "rb"))
+    rows, tr = sim_pool(r, ev[pid], [(N, K, (th,))], gas, bf, eu, trace=True)
+    x = rows[0]; t = tr[0]; ctx = Ctx(r)
+    pr("(2) HAND TRACE pool", pid, "group", r["group"], "quote", r["quote"], "init_ts", r["timestamp"], "params N,K,thr", (N, K, th))
+    pr("   entry ts %d; pre-buy sqrtP %d (P=%.6g quote/token), active L %d, quote-value of virtual reserves %.6g, big_vs_liq %s"
+       % (x["entry_ts"], t["s_entry"], ctx.P(t["s_entry"]), t["L_entry"], x["quote_value_virtual_reserves"], x["big_vs_liq"]))
+    pr("   stake %.8g %s (eth_usd %.2f); buy fee %s pips (%s), hook cut %.4f; tokens bought %.6g; avg exec %.6g; P_entry(post-buy marginal) %.6g; impact %.3f%%"
+       % (x["stake_quote"], ctx.qunit, x["eth_usd_entry"], x["buy_fee_pips"], x["buy_fee_source"], x["hook_fee_buy_frac"], x["tokens_bought"],
+          x["avg_exec_price"], x["P_entry"], x["buy_impact_pct"]))
+    pr("   range ticks [%d,%d] -> price multiples [%.4f, %.4f] of P_entry; L_ours %d" % (t["tl"], t["tu"], x["range_lo_mult"], x["range_hi_mult"], t["Lo"]))
+    for (ts, kind, f, v, px) in t["fee_rows"]:
+        pr("     fee event t=+%ds side=%s amount_raw=%.6g value_quote=%.6g P_after=%.6g" % (ts - x["entry_ts"], kind, f, v / 10 ** ctx.qdec, px))
+    pr("   exit rule %s at +%ds; P_exit %.6g; quote from range %.6g; token left %.6g; fees quote %.6g + token %.6g; sold %.6g tokens -> %.6g quote (fee %s pips, filled %s)"
+       % (x["exit_rule"], x["hold_s"], x["P_exit"], x["token_sold_via_range_quote"], x["token_left_in_position"], x["fees_quote"], x["fees_token"],
+          x["final_sell_tokens"], x["final_sell_proceeds"], x["sell_fee_pips"], x["sell_filled"]))
+    pr("   gas %.6g quote (4 txs); result %.6g quote = %.3f%% of stake = USD %.4f" % (x["gas_quote"], x["result_quote"], x["result_pct"], x["result_usd"]))
+    open(os.path.join(OUT, "sanity.txt"), "w").write("\n".join(out) + "\n")
 
 
 if __name__ == "__main__":
@@ -770,3 +912,5 @@ if __name__ == "__main__":
     elif st == "prep": prep()
     elif st == "train": stage_train(int(sys.argv[2]) if len(sys.argv) > 2 else None)
     elif st == "test": stage_test()
+    elif st == "sanity": stage_sanity()
+    elif st == "summary": stage_summary()

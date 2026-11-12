@@ -1,0 +1,31 @@
+(0) tick-map active L == Swap.liquidity: 1346598 of 1346598 train swaps (mismatch 0)
+(1a) historical buys re-executed exact-in from reconstructed state (240 random train pools with >=20 swaps):
+                  n  share_out_exact  share_sqrtP_exact  med_abs_rel_err  p99_abs_rel_err
+group                                                                                    
+clanker_v41    3823         0.995815           0.995815              0.0     0.000000e+00
+doppler_bdf9  17513         0.993205           0.993205              0.0     0.000000e+00
+no_hook       28321         0.776632           0.776208              0.0     2.163711e-08
+zora_0469      1418         1.000000           1.000000              0.0     0.000000e+00
+    note: clanker buys: Swap amounts are pool-level (after the hook's 20% protocol fee taken from input), so pool math is checked; exact-out swaps re-executed as exact-in can differ by rounding.
+(1b) no_hook pool 0x9caf7e5a8880d7b531e1286d06f6c6fb99922e71a6ab955279193e7fca823c62 buy at T_init+102s: quote_in=199.98 (USD 200.0) | sim out=579268706154414975095 actual out=579268706154414975095 | impact sim 0.347357% actual 0.347357% | sqrtP exact True
+(1b) doppler_bdf9 pool 0x3513e9a0e38b1cabde38a72f2dcde00a67c3756700794e006d8375d67e9328d6 buy at T_init+332s: quote_in=0.0793797 (USD 190.0) | sim out=39084622993109573970839 actual out=39084622993109573970839 | impact sim 0.045015% actual 0.045015% | sqrtP exact True
+(1b) zora_0469 pool 0x5ec89b1080df5eaf84e06ebe58b62af32e0c0ac1eaa9d33c1515a85a93082353 buy at T_init+118s: quote_in=0.0432331 (USD 99.7) | sim out=486904822155255148271412 actual out=486904822155255148271412 | impact sim 6.643931% actual 6.643931% | sqrtP exact True
+(1b) clanker_v41 pool 0x6967ab888869d7b8e081c1458ec1fca04262436d4cb7f03604b5b9e8108df428 buy at T_init+116s: quote_in=0.0852655 (USD 201.3) | sim out=289437604884556218427178080 actual out=289437604884556218427178080 | impact sim 18.352128% actual 18.352128% | sqrtP exact True
+(3) gas sample (clean txs):
+        n   gas_p10  gas_median   gas_p90  l1_fee_median_wei  l1_fee_p90_wei  priority_median_wei  base_fee_median_wei
+kind                                                                                                                  
+burn  300  115700.4    167673.5  431816.0       1.491136e+09    5.665382e+09            1025559.0            5000000.0
+buy   290  180748.0    186970.0  187990.6       1.771779e+09    6.764937e+09             550000.0            5000000.0
+mint  300  175804.6    246736.5  368001.0       2.148903e+09    7.858555e+09            3160396.5            5000000.0
+sell  299  194414.0    199342.0  200330.0       1.729181e+09    7.385282e+09            1000000.0            5000000.0
+    dropped (not clean): {'buy': 10, 'sell': 1}
+    params used: {"buy": {"n": 290, "gas_used_median": 186970.0, "l1_fee_median_wei": 1771778706.5}, "mint": {"n": 300, "gas_used_median": 246736.5, "l1_fee_median_wei": 2148902849.0}, "burn": {"n": 300, "gas_used_median": 167673.5, "l1_fee_median_wei": 1491136203.0}, "sell": {"n": 299, "gas_used_median": 199342.0, "l1_fee_median_wei": 1729180848.0}, "priority_median_wei": 1105642.0}
+(2) HAND TRACE pool 0x3757e5b8f24999d3f19522b32273af157e7397a311597466e1c0b9e3f422981d group doppler_bdf9 quote WETH init_ts 1792878375 params N,K,thr (30, 3, 0.0025)
+   entry ts 1792878405; pre-buy sqrtP 490491562998837395198130367 (P=3.83269e-05 quote/token), active L 4777674634848837069403, quote-value of virtual reserves 59.156, big_vs_liq False
+   stake 0.085855329 ETH (eth_usd 2329.50); buy fee 3000 pips (static), hook cut 0.0000; tokens bought 2226.91; avg exec 3.85535e-05; P_entry(post-buy marginal) 3.85491e-05; impact 0.580%
+   range ticks [-101400,-90660] -> price multiples [1.0244, 2.9983] of P_entry; L_ours 33681001948447042560
+     fee event t=+1552s side=q amount_raw=2.00595e+14 value_quote=0.000200595 P_after=6.85129e-05
+     fee event t=+1672s side=q amount_raw=8.40038e+13 value_quote=8.40038e-05 P_after=8.30279e-05
+     fee event t=+1696s side=q amount_raw=1.6493e+14 value_quote=0.00016493 P_after=0.000125412
+   exit rule A at +1696s; P_exit 0.000125412; quote from range 0.150446; token left 0; fees quote 0.000449529 + token 0; sold 2.6e-17 tokens -> 0 quote (fee 3000 pips, filled True)
+   gas 4.89606e-06 quote (4 txs); result 0.0650358 quote = 75.750% of stake = USD 151.5009
