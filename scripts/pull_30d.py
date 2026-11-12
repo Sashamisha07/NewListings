@@ -172,6 +172,7 @@ def pull_range(frm, to, ids, tag):
             txs = {t.hash: t for t in (r.data.transactions or [])}
             blks = {b.number: b for b in (r.data.blocks or [])}
             with lock: RS["logs"] += len(r.data.logs)
+            if os.environ.get("P30_VERBOSE"): print("  req", cur, "->", r.next_block, "logs", len(r.data.logs), "t", time.strftime("%H:%M:%S"), flush=True)
             for l in r.data.logs:
                 b = blks[l.block_number]; t = txs.get(l.transaction_hash); ts = C.T(b.timestamp)
                 txf = t.from_.lower() if t and t.from_ else None
