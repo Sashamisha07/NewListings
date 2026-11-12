@@ -1,0 +1,430 @@
+{
+ "internal_swaps": [
+  {
+   "name": "Clanker locker fee conversion (sender=locker)",
+   "n_swaps": 35566,
+   "n_shocks": 26220,
+   "n_pools": 479,
+   "usd_sum": 26390.278707178382,
+   "usd_p50_p90_max": [
+    0.04939432023113652,
+    2.544190730110947,
+    74.21156387200524
+   ],
+   "abs_dev_p50_p90": [
+    2.0757846572276353e-06,
+    0.00011452847903835843
+   ],
+   "share_buy": 0.20873379099923722,
+   "trigger_txfrom_distinct": 3069,
+   "trigger_top1_share": 0.04603356216628528,
+   "share_with_user_swap_after_in_same_tx": 1.0,
+   "share_user_after_opposite": 0.4780701754385965,
+   "share_with_opposite_swap_5blk": 0.4752479023646072,
+   "gain5_usd_sum": 60372.97917565627,
+   "gain5_usd_p50_p90_over_shocks_with_arb": [
+    0.0,
+    2.57900709282779
+   ],
+   "arb_distinct": 1606,
+   "arb_top1": [
+    "0x9a3811b1afeadf2800b499eb234a7ab8f366dfbf",
+    1535
+   ],
+   "arb_top1_share": 0.12318433512559185,
+   "reversion5_median": -51.68732777030915,
+   "first_conversion_per_pool": {
+    "pools": 479,
+    "age_s_p25_50_75": [
+     180.0,
+     246.0,
+     1043.0
+    ],
+    "usd_p50_p90_max": [
+     0.01847924289163711,
+     1.1424874254007271,
+     20.548890211353378
+    ],
+    "usd_sum": 260.53803912928373,
+    "abs_dev_p50_p90": [
+     1.8463501818601056e-05,
+     0.0008220973772620004
+    ],
+    "gain5_sum": 171.04314033965633,
+    "share_with_opposite_5blk": 0.05845511482254697,
+    "share_buy": 0.020876826722338204
+   },
+   "later_conversions": {
+    "n": 25741,
+    "usd_p50_p90": [
+     0.052445266715312695,
+     2.568232400231516
+    ]
+   }
+  },
+  {
+   "name": "Zora hook fee conversion (sender=hook)",
+   "n_swaps": 14007,
+   "n_shocks": 13896,
+   "n_pools": 2431,
+   "usd_sum": 3021.9576013060387,
+   "usd_p50_p90_max": [
+    0.02364525317597805,
+    0.5935443234375251,
+    23.26195302762108
+   ],
+   "abs_dev_p50_p90": [
+    3.40288455395522e-05,
+    0.016197541311234735
+   ],
+   "share_buy": 0.0,
+   "trigger_txfrom_distinct": 1287,
+   "trigger_top1_share": 0.12651122625215888,
+   "share_with_user_swap_after_in_same_tx": 0.005469199769717904,
+   "share_user_after_opposite": 0.0,
+   "share_with_opposite_swap_5blk": 0.0807426597582038,
+   "gain5_usd_sum": 0.00413149524228886,
+   "gain5_usd_p50_p90_over_shocks_with_arb": [
+    0.0,
+    0.0
+   ],
+   "arb_distinct": 89,
+   "arb_top1": [
+    "0x6c71fe45b89b0257b76c406b3fcb333b43f56dce",
+    443
+   ],
+   "arb_top1_share": 0.3948306595365419,
+   "reversion5_median": -274.6870364934209
+  },
+  {
+   "name": "Doppler Rehype buyback/rebalance (sender=Rehype)",
+   "n_swaps": 27162,
+   "n_shocks": 17416,
+   "n_pools": 1120,
+   "usd_sum": 12761.949326042308,
+   "usd_p50_p90_max": [
+    0.13683306847057652,
+    1.895627110427713,
+    123.78570702454765
+   ],
+   "abs_dev_p50_p90": [
+    1.680189011638213e-05,
+    0.00028717209329133194
+   ],
+   "share_buy": 0.4417776757005053,
+   "trigger_txfrom_distinct": 2113,
+   "trigger_top1_share": 0.04685346807533303,
+   "share_with_user_swap_after_in_same_tx": 0.000861276986678916,
+   "share_user_after_opposite": 0.0,
+   "share_with_opposite_swap_5blk": 0.5597726228755168,
+   "gain5_usd_sum": 75563.98796907737,
+   "gain5_usd_p50_p90_over_shocks_with_arb": [
+    0.0,
+    2.316916732723953
+   ],
+   "arb_distinct": 1343,
+   "arb_top1": [
+    "0xe950337f36e45c316c53c69a5f285487b54f0bad",
+    910
+   ],
+   "arb_top1_share": 0.09334290696481691,
+   "reversion5_median": 312.7844788744482
+  },
+  {
+   "name": "Zora LimitOrderBook payout swap (sender=LOB)",
+   "n": 0
+  }
+ ],
+ "limit_order_fills": {
+  "fills_total": 1442,
+  "fills_with_referral": 524,
+  "ref_usd_sum": 57.77470092359461,
+  "ref_recipients": {
+   "0x0f45de82aa60f220481fe6c8443d9ed9097e9edf": {
+    "fills": 42,
+    "usd": 8.120434878648547,
+    "self_ref_share": 0.0,
+    "in_swap_tx_share": 0.9285714285714286
+   },
+   "0x2f90cd8071ed301b519668d5da21785bce9efafd": {
+    "fills": 11,
+    "usd": 3.9827412814296883,
+    "self_ref_share": 1.0,
+    "in_swap_tx_share": 1.0
+   },
+   "0x7bf90111ad7c22bec9e9dff8a01a44713cc1b1b6": {
+    "fills": 461,
+    "usd": 39.953507620080764,
+    "self_ref_share": 0.0,
+    "in_swap_tx_share": 0.9718004338394793
+   },
+   "0x950db9954115d4ee60623dfdde181af8a1ca6dc1": {
+    "fills": 10,
+    "usd": 5.718017143435616,
+    "self_ref_share": 1.0,
+    "in_swap_tx_share": 0.8
+   }
+  },
+  "pure_fill_txs": 9,
+  "pure_fill_ref_usd": 2.1619776104282047,
+  "pure_fill_gas_usd": 0.06805907102992494,
+  "pure_fill_callers": {
+   "0xbdbebd58cc8153ce74530bb342427579315915b2": 3,
+   "0x4b5c33c3c7a31bd108f5a99b64683b0056a62226": 3,
+   "0x1278c1e48e3c9548a5d9f2b16dc27ed311b0697c": 1,
+   "0x501ef174b66883ba40f92e6fb24bfb49331d4d4c": 1,
+   "0xaf2bfb6b69dfe6efd257fe8cd694175156a23812": 1
+  },
+  "direct_fill_calls_tx_to_LOB": 4
+ },
+ "airlock_migrate": {
+  "alltime_events": 78,
+  "last_block": 51799917,
+  "in_window": 0,
+  "direct_calls_in_window": 0
+ },
+ "direct_calls": [
+  {
+   "function": "0x7777777c783bad88dacaf9a19e04238341e4497b.fill((address,address,uint24,int24,address),bool,int24,int24,uint256,address)",
+   "calls": 4,
+   "calls_ok": 4,
+   "distinct_callers": 2,
+   "top1_caller": "0x0f45de82aa60f220481fe6c8443d9ed9097e9edf",
+   "top1_share": 0.75,
+   "gas_usd_total": 0.034261192911144926,
+   "gas_usd_median": 0.0009085306416793506
+  },
+  {
+   "function": "0x9982538f41f2ae29ddb9d3d9307010052984fdbb.collectFees(address)",
+   "calls": 86,
+   "calls_ok": 86,
+   "distinct_callers": 1,
+   "top1_caller": "0x8c4b5bb3aee821ff68e3d31a9890c7410c75ac0b",
+   "top1_share": 1.0,
+   "gas_usd_total": 0.3196452765417215,
+   "gas_usd_median": 0.0031178034027806805,
+   "caller_is_beneficiary_share": 0.0,
+   "payment_to_caller_usd": "beneficiary share only"
+  },
+  {
+   "function": "0x9982538f41f2ae29ddb9d3d9307010052984fdbb.collectFees(bytes32)",
+   "calls": 38,
+   "calls_ok": 38,
+   "distinct_callers": 9,
+   "top1_caller": "0xe32292df6a140465a64831984d931f38d9a7125b",
+   "top1_share": 0.2631578947368421,
+   "gas_usd_total": 0.06883886348935524,
+   "gas_usd_median": 0.0015268810113733642,
+   "caller_is_beneficiary_share": 1.0,
+   "payment_to_caller_usd": "beneficiary share only"
+  },
+  {
+   "function": "0xbdf938149ac6a781f94faa0ed45e6a0e984c6544.collectFees(bytes32)",
+   "calls": 8200,
+   "calls_ok": 7861,
+   "distinct_callers": 1134,
+   "top1_caller": "0x0dca33ffd6e69b47280f50442b5ebc722215ad1c",
+   "top1_share": 0.37146341463414634,
+   "gas_usd_total": 44.790904204524466,
+   "gas_usd_median": 0.004753830776314184,
+   "caller_is_beneficiary_share": 0.9579268292682926,
+   "payment_to_caller_usd": "beneficiary share only"
+  },
+  {
+   "function": "0xd59ce43e53d69f190e15d9822fb4540dccc91178.collectFees(bytes32)",
+   "calls": 3088,
+   "calls_ok": 3088,
+   "distinct_callers": 19,
+   "top1_caller": "0xf60633d02690e2a15a54ab919925f3d038df163e",
+   "top1_share": 0.422279792746114,
+   "gas_usd_total": 12.535689551896702,
+   "gas_usd_median": 0.0035740533575820237,
+   "caller_is_beneficiary_share": 1.0,
+   "payment_to_caller_usd": "beneficiary share only"
+  },
+  {
+   "function": "0xf3622742b1e446d92e45e22923ef11c2fcd55d68.claim(address,address)",
+   "calls": 2094,
+   "calls_ok": 2092,
+   "distinct_callers": 756,
+   "top1_caller": "0xed54a7edacdb95fd84c108552daf7f232fe1e81d",
+   "top1_share": 0.09455587392550144,
+   "gas_usd_total": 1.866432957182882,
+   "gas_usd_median": 0.0007902834791813928,
+   "caller_is_fee_owner_share": 0.670487106017192,
+   "payment_to_caller_usd": "self only (pays feeOwner)"
+  },
+  {
+   "function": "0xffa37784d619f228d8b379d287a4d7282e500762.collectRewards(address)",
+   "calls": 948,
+   "calls_ok": 934,
+   "distinct_callers": 15,
+   "top1_caller": "0x1e5a3c8b0120e28ca3fc554e6a7b7957975ad492",
+   "top1_share": 0.9177215189873418,
+   "gas_usd_total": 2.0910361456156252,
+   "gas_usd_median": 0.0019528484759897382,
+   "delay_s_q25_50_75": [
+    15.5,
+    222.5,
+    536.5
+   ],
+   "calls_with_conversion_swap": 13,
+   "conversion_swap_usd_sum": 12.319425584350485,
+   "payment_to_caller_usd": 0.0,
+   "arb_after_5blk_usd": 0.0,
+   "abs_dev_p50": 1.890955272611508e-05
+  }
+ ],
+ "attributable": {
+  "clanker_conv": {
+   "shocks": 26220,
+   "share_dev_gt_fee": 0.002326468344774981,
+   "ev_usd_30d": 0.13917580947018876,
+   "ev_max": 0.03556466395256261,
+   "ev_top5": [
+    {
+     "pool": "0x14d56b39e943bf3435896ea8ce2f54384a388cf8bbfdcddbc44b1e2b07bd3be9",
+     "tx": "0xd252bb59b87c111a235c20bb1a83d92c8a3b659dd448c06d91eafc41de7dce1b",
+     "usd": 8.006850783581827,
+     "dev": 0.0513602945971512,
+     "f": 0.03,
+     "ev": 0.03556466395256261
+    },
+    {
+     "pool": "0xb432e416a1086a7c4e497b49058c44ad49a2694539a2471b314f93c9106f82db",
+     "tx": "0x06d00d31410cd594c49bcd6521ca88de59ed6956de8cfc70fab153899f532448",
+     "usd": 0.0547092221227579,
+     "dev": -0.9999075642101546,
+     "f": 0.01,
+     "ev": 0.02680772600905602
+    },
+    {
+     "pool": "0x29d63cd6ec1420e1f4ec1b79f47ebc535d19d42416270f0940179132fda7b7d4",
+     "tx": "0xafe76da91ebe33686081ea2a7c7f1f155d1b0f8f9dfe401cfcea1ee80336ee8b",
+     "usd": 0.0328820491421715,
+     "dev": -0.9855392819663136,
+     "f": 0.01,
+     "ev": 0.01587612328536254
+    },
+    {
+     "pool": "0x5767513b98c7a52cd2f94bb5e30cab998acdf6f0cc7ffe7aa37d0cd49293071d",
+     "tx": "0xb17615f2de6bfdd0748662d2252d4348c656e311b50ce923be409df3055b1494",
+     "usd": 0.029479121189424,
+     "dev": -0.997668520767196,
+     "f": 0.01,
+     "ev": 0.014411881803978795
+    },
+    {
+     "pool": "0x8bc634771ded3d01de173219fe3862bd17f80e887b73f81de09c34bad12aa395",
+     "tx": "0xe28192d382d459a097d8573a6b44c99e337d53181720c6fcf9a223688da9f001",
+     "usd": 13.911706731424978,
+     "dev": -0.0269548086633092,
+     "f": 0.02,
+     "ev": 0.012482010330779928
+    }
+   ],
+   "fee_p50": 0.01,
+   "naive_lin_bound_usd": 9.104260370212383
+  },
+  "zora_conv": {
+   "shocks": 13896,
+   "share_dev_gt_fee": 0.12017846862406448,
+   "ev_usd_30d": 30.915239314027197,
+   "ev_max": 1.2826747422622442,
+   "ev_top5": [
+    {
+     "pool": "0x683c5e24dffb28180890e0c90e9f9c3f135125073ef7b4eba4dd0a1549f788e8",
+     "tx": "0x51adc65619960598e220e32dfad4133b37798cb1fd65ababa5ca1b22f2118056",
+     "usd": 2.6174364702831228,
+     "dev": -1.0,
+     "f": 0.01,
+     "ev": 1.2826747422622442
+    },
+    {
+     "pool": "0xeb08986756e5b4ac28b6fbdb83761b048822b24f347f98dfb83cebc9dfb220e9",
+     "tx": "0xfd835fb0bf19a5b58fe2791199258aa52b437b003714dffed3103c9bc9242928",
+     "usd": 2.539884416172223,
+     "dev": -1.0,
+     "f": 0.01,
+     "ev": 1.2446703581451979
+    },
+    {
+     "pool": "0xf668bf843ee3e71be5bc1968cc766fd42bafda142b3a39cff0d0045be761a3fd",
+     "tx": "0xc9a92511af747a0a1fce63a7b8beb8bd89539af85364696188f5030c32f55c12",
+     "usd": 2.3230946285056224,
+     "dev": -1.0,
+     "f": 0.01,
+     "ev": 1.1384325226991803
+    },
+    {
+     "pool": "0x57a8eecdf539ecba66c2634acad7ec546d3c97e1e5e481c09d07d8b60ce307b1",
+     "tx": "0x07e540d34f2bf162debb4a8e72fbf2fdd80b9382f285f7a352da2806f822a559",
+     "usd": 1.7139370398540286,
+     "dev": -1.0,
+     "f": 0.01,
+     "ev": 0.8399148463804667
+    },
+    {
+     "pool": "0x07fa1acc0439c4075c6bbd98cb69b5b2d5df80ea934f7ac0bed33bda3e9c2f34",
+     "tx": "0x3d002007fc3cf4a136fe27702cfa1ec6b8c38233ad76c658b50f941403031ee6",
+     "usd": 1.5753741243221553,
+     "dev": -1.0,
+     "f": 0.01,
+     "ev": 0.7720120896240722
+    }
+   ],
+   "fee_p50": 0.01,
+   "naive_lin_bound_usd": 33.41052106664838
+  },
+  "rehype": {
+   "shocks": 17416,
+   "share_dev_gt_fee": 0.08342903077629765,
+   "ev_usd_30d": 127.84465604140931,
+   "ev_max": 22.644726835470646,
+   "ev_top5": [
+    {
+     "pool": "0x342c3e88e1dcd02c55a1cc8c7f7168349bd072acda7dfe44cb140a1fbe8c04a8",
+     "tx": "0x4f0631a57645d704af63765c5b69284bc02734ec5e93d1c00cdb903f5e0f8e8a",
+     "usd": 105.50862761943752,
+     "dev": -0.4431382428024971,
+     "f": 0.007,
+     "ev": 22.644726835470646
+    },
+    {
+     "pool": "0x695b051b1306dc560407a1f44c34899edd6aad23346a34341e98d77bd5def5d3",
+     "tx": "0xbf7cd436bfe9702774e8a6d4140673cbcf427dd9a92b531bb09ab2edc94df3a1",
+     "usd": 123.78570702454763,
+     "dev": -0.1871256532570736,
+     "f": 0.007,
+     "ev": 10.731447719555357
+    },
+    {
+     "pool": "0xebdf74e7c845cc4978725afdddae91013f7b6405ad4051dc5f046b4729f6f549",
+     "tx": "0xf228c130b3ae0eb83501d6e28428fe74e0fc2a50827c8ceee72d23e6865806ba",
+     "usd": 119.51310624677492,
+     "dev": -0.1839535077153022,
+     "f": 0.007,
+     "ev": 10.17175326415283
+    },
+    {
+     "pool": "0x160691fbe329b806113ce032c72595a12974ed029b449fc96acd7fa02f6b33f2",
+     "tx": "0xbf55456a6970e327e58ded1b78cb072907a5ad0977d92d4f32d80049c6f39847",
+     "usd": 39.14876988364358,
+     "dev": -0.3297213133702408,
+     "f": 0.007,
+     "ev": 6.182959478456797
+    },
+    {
+     "pool": "0x6cddd7b0fe57e194d14f0b434ef6cb204a5090a118a4684529646aa7887bd7d5",
+     "tx": "0xf02d55fcd5424c730955328c597f8fa29fe4d2e8cb4d867b0a9d93b53238e968",
+     "usd": 33.76050838758373,
+     "dev": -0.2774038112579347,
+     "f": 0.007,
+     "ev": 4.449304980676719
+    }
+   ],
+   "fee_p50": 0.007,
+   "naive_lin_bound_usd": 214.22931953162416
+  }
+ }
+}
