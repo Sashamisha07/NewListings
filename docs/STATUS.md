@@ -36,5 +36,13 @@
 - Внимание: колонка `creator` (tx.from Initialize) для Doppler/Zora — бандлер ERC-4337;
   «не создатель» надо определять по sender ModifyLiquidity / tx.to / UserOperationEvent.sender.
 
+## Шаги 1–4 — выполнены (2026-11-12)
+- Шаг 1: 34 653 пула (12.10–10.11 UTC), сырые данные только в scratchpad (не в git), скрипт `scripts/pull_30d.py`.
+- Шаг 2: `data/step2/`, `docs/step2_stats.md`. Сверка 10 пулов с GeckoTerminal: `data/step2/crosscheck_10_pools.csv`.
+- Шаг 3: `data/step3/`, `docs/step3_sim.md`; сводка группа × половина × фильтр: `data/step3/summary_by_group_half.csv`.
+  Две модели: hist (по ТЗ, путь цены исторический) и resim (наша покупка и позиция встроены в тик-карту).
+  Ошибка двойного учёта комиссии хука Clanker исправлена; тест пересчитан один раз после исправления.
+- Шаг 4: `data/step4/`, `docs/step4_who.md`.
+
 ## Дальше
-Ждём выбора пользователем групп пулов для шага 1 (выгрузка 30 суток, ~1 ч по лимиту 15 запр/мин).
+Ждём решения пользователя.
