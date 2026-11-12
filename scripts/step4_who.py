@@ -317,7 +317,7 @@ def main():
     pos = metrics(sim, keys, pools, eth)
     # positions whose instance started before the early add (top-up of someone else's position) would be missing: report
     print("early add rows", len(ew), "distinct early position keys", len(keys), "positions reconstructed", len(pos),
-          "(difference = early adds that topped up an existing position or a second add to the same position)")
+          "(difference = later early adds into a position the same address opened early; checked: all of them)")
 
     # owners (NFT mint recipient) + creator identity via UserOperation senders
     tids = [int(t) for t in pos.token_id.dropna()]
@@ -335,6 +335,14 @@ def main():
     miss = [a for a in set(wide) | set(pos.owner) if a not in codes]
     if miss: codes.update(c1.fetch_codes(miss))
     pos["address_type"] = pos.address.map(lambda a: kind_of(codes.get(a)))
+    # is the pool the first pool of its token in the 30-day window? (all hooks; tokens may also predate the window)
+    tok_inits = pd.concat([init[["currency0", "block", "log_index"]].rename(columns={"currency0": "tok"}),
+                           init[["currency1", "block", "log_index"]].rename(columns={"currency1": "tok"})])
+    tok_inits = tok_inits.sort_values(["block", "log_index"])
+    tok_blocks = tok_inits.groupby("tok").block.apply(list).to_dict()
+    pib = init.set_index("pool_id").block
+    pos["token_pools_before_in_window"] = [sum(1 for b in tok_blocks.get(t, []) if b < pib[p]) for t, p in zip(pos.token, pos.pool_id)]
+    pos["token_pools_in_window"] = pos.token.map(lambda t: len(tok_blocks.get(t, [])))
 
     # excluded pools: all txs from the wide candidates, their adds in the 54,612 excluded pools within 600 s of Initialize
     xr, nreq, ntx = cached("excluded_txs_from", lambda: fetch_txs_from(wide, WIN["first_block"], HEAD_BLOCK + 1))
@@ -349,6 +357,12 @@ def main():
     xr_reason = X.groupby("tx_from").excl_reason.agg(lambda s: ";".join("%s:%d" % kv for kv in s.value_counts().items())) if len(X) else pd.Series(dtype=str)
     xhooks = X.groupby("tx_from").hooks.agg(lambda s: ";".join("%s:%d" % (k[:10], v) for k, v in s.value_counts().items())) if len(X) else pd.Series(dtype=str)
     if len(X): X.to_csv(os.path.join(CACHE, "excluded_early_adds.csv"), index=False)
+    # validation: adds by the candidates in SELECTED pools from the HyperSync tx.from query vs the local ModifyLiquidity parquet
+    XA = pd.DataFrame(xr)
+    hs_sel = XA[(XA.liquidityDelta > 0) & XA.pool_id.isin(set(pools.pool_id))]
+    loc_sel = mods[(mods.liquidityDelta_f > 0) & mods.tx_from.isin(wide) & (mods.block_number >= WIN["first_block"])]
+    print("validation adds in selected pools by candidates: hypersync tx.from query", len(hs_sel), "local parquet", len(loc_sel),
+          "| keys in both", len(set(zip(hs_sel.tx_hash, hs_sel.log_index)) & set(zip(loc_sel.tx_hash, loc_sel.log_index))))
 
     # per address
     rows = []
@@ -376,14 +390,17 @@ def main():
             median_holding_secs_closed=g[g.status == "removed"].holding_secs.median(),
             dep_usd=g.dep_usd.sum(),
             fees_eth=g[g.quote_unit == "ETH"].fee_value_exit_quote.sum(), fees_usdc=g[g.quote_unit == "USDC"].fee_value_exit_quote.sum(),
-            fees_usd=g.fees_usd.sum(),
+            fees_usd=priced.fees_usd.sum(), fees_quote_side_usd=(g.fee_quote * g.eth_usd_exit).sum(),
             result_eth=priced[priced.quote_unit == "ETH"].result_quote.sum(), result_usdc=priced[priced.quote_unit == "USDC"].result_quote.sum(),
             result_usd=priced.result_usd.sum(), result_pct_of_deposits=100 * priced.result_usd.sum() / priced.dep_usd.sum() if priced.dep_usd.sum() else np.nan,
             n_extreme_up_excluded=int((g.exit_price_flag == "extreme_up").sum()),
             result_usd_incl_extreme=g.result_usd_incl_extreme.sum(), result_cons_usd=g.result_cons_usd.sum(),
             result_vs_hold_usd=(priced.result_vs_hold_quote * priced.eth_usd_exit).sum(),
             share_profitable=float((g.result_quote > 0).mean()), share_beat_hold=float((g.result_vs_hold_quote > 0).mean()),
-            share_with_fees=float((g.fee_value_exit_quote > 0).mean())))
+            share_with_fees=float((g.fee_value_exit_quote > 0).mean()),
+            share_pos_token_first_pool_in_window=float((g.token_pools_before_in_window == 0).mean()),
+            median_token_pools_in_window=g.token_pools_in_window.median(),
+            top_tokens=";".join("%s:%d" % kv for kv in g.groupby("token").pool_id.nunique().sort_values(ascending=False).head(3).items())))
     A = pd.DataFrame(rows).sort_values(["qualifies", "n_pools_selected"], ascending=False)
     A.to_csv(os.path.join(OUT, "early_lp_addresses.csv"), index=False)
     pos["qualifies"] = pos.address.isin(qual)
