@@ -1,10 +1,27 @@
 import glob, time, json, sys, math, random
 import numpy as np, pandas as pd, requests
+POST='--post' in sys.argv
 D='/tmp/claude-0/-home-user-newlistings/d7a4e132-dc28-5145-bee3-ea6b0670789e/scratchpad/step1/'
 OUT='/home/user/newlistings/data/step2/crosscheck_10_pools.csv'
 SEED=42
 ZORA='0x0469a4bd3724dc86c9542f4694c976da13c450c0'
 USDC='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+def post():
+    df=pd.read_csv(OUT)
+    df=df[[c for c in df.columns if not c.startswith(('dr','verdict'))]]
+    for i,r in df.iterrows():
+        ds=json.loads(r.days)
+        for k,d in enumerate(ds,1):
+            df.loc[i,f'day{k}']=d['day']; df.loc[i,f'day{k}_ours_usd']=d['our']; df.loc[i,f'day{k}_gt_usd']=d['gt']; df.loc[i,f'day{k}_ratio']=d['ratio']
+        ratios=[d['ratio'] for d in ds]
+        bad=[]
+        if abs(r.created_diff_s)>60: bad.append('created')
+        if abs(r.price_ratio_hour-1)>0.05: bad.append('price_hour')
+        if any(abs(x-1)>0.05 for x in ratios): bad.append('volume')
+        df.loc[i,'verdict']='OK' if not bad else 'DISCREPANCY: '+','.join(bad)
+    df.to_csv(OUT,index=False); print(df[['group','created_diff_s','price_ratio_hour','price_ratio_now','day1_ratio','day2_ratio','day3_ratio','verdict']].to_string())
+    sys.exit()
+if POST: post()
 pools=pd.read_parquet(D+'pools.parquet')
 files=sorted(glob.glob(D+'swaps/*.parquet'))
 cols=['pool_id','timestamp','sender','amount0_f','amount1_f','sqrtPriceX96','tx_hash','block_number','log_index']
