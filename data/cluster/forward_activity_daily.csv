@@ -1,0 +1,5 @@
+day_utc,init_total,new_no_hook_pools,fee_zero_no_hook_pools,censored_pools,in_prior_dataset,pools_with_cluster_buy_first24h,pools_cluster_same_block_cobuy,pools_0x3be898,pools_0xf8e5dd,pools_0x7c4541,pools_0x8da79c,cluster_buy_txs_by_buy_day,share_pools_with_cluster_buy
+2026-11-10,1854,310,2,0,310,2,2,2,2,2,2,8,0.0065
+2026-11-11,2102,358,0,0,0,2,2,2,2,2,0,6,0.0056
+2026-11-12,1839,345,0,196,0,2,2,2,2,2,0,6,0.0058
+2026-11-13,1127,133,0,133,0,1,1,1,1,1,0,3,0.0075

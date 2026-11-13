@@ -1,0 +1,10 @@
+group_id,address,is_cluster,forward_pools_bought,n_partners,partners_with_cluster,in_prior_buyers,prior_pools_bought,in_prior_cobuy_groups,prior_partner_of_cluster
+1,0x3be898e54e76edc34b9d4eaf4775402432b4f29b,True,7,2,2,True,104,True,False
+1,0x7c4541193a4928d14eb37e645adee082bce84ab9,True,7,2,2,True,102,True,False
+1,0xf8e5dd597ffdc9f82b10d816303a34b73d31f749,True,7,2,2,True,104,True,False
+2,0x9fbd0eaa6d023d74a065554641ee0fd2bd230f4f,False,6,1,0,True,103,True,True
+2,0xf9d139d486a062e40e9571fe34d44837d5a7db58,False,6,1,0,True,103,True,True
+3,0x5bfc716601604873256a16d387e71be858696b71,False,5,1,0,True,8,True,False
+3,0x801836d447dd2f86924b435d4895451b07ebd268,False,5,1,0,True,8,True,False
+4,0x85d9efd5635f848c17ab24749b7b8909bd0c676f,False,21,1,0,True,3,False,False
+4,0xe950337f36e45c316c53c69a5f285487b54f0bad,False,17,1,0,True,119,True,False

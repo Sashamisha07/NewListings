@@ -1,0 +1,34 @@
+{
+ "per_addr": {
+  "0x3be898e54e76edc34b9d4eaf4775402432b4f29b": {
+   "pools": 7,
+   "buy_swaps": 7
+  },
+  "0xf8e5dd597ffdc9f82b10d816303a34b73d31f749": {
+   "pools": 7,
+   "buy_swaps": 7
+  },
+  "0x7c4541193a4928d14eb37e645adee082bce84ab9": {
+   "pools": 7,
+   "buy_swaps": 7
+  },
+  "0x8da79c8c7488a59f193954ca9b26675fe6614e56": {
+   "pools": 2,
+   "buy_swaps": 2
+  }
+ },
+ "cluster_pools": 7,
+ "same_block_pools": 7,
+ "fwd_stats": {
+  "multi_buyer_blocks": 297,
+  "skipped_blocks_gt_max": 0
+ },
+ "prior_stats": {
+  "multi_buyer_blocks": 70845,
+  "skipped_blocks_gt_max": 22
+ },
+ "prior_cluster_pools": 105,
+ "prior_days": 29.99556712962963,
+ "n_groups": 4,
+ "n_new_addr": 6
+}
