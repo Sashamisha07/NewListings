@@ -1,0 +1,15 @@
+{
+ "leader_set": "formal",
+ "D": 1,
+ "rule": "C300",
+ "variant": "start",
+ "dedup_one_per_pool": false,
+ "criterion": "max train sum_usd without top-5 trades (variant start, independent events)",
+ "train_sum_usd": 68748.04091660948,
+ "train_sum_without_top5": 51969.846620243174,
+ "by_sum_usd": {
+  "leader_set": "formal",
+  "D": "1",
+  "rule": "C300"
+ }
+}
