@@ -237,6 +237,9 @@ def main():
     out.append(dict(metric="снятие в течение 60 с, плацебо по возрасту и размеру (>=1e-4 ETH)", outsider=y.mean(), placebo=pl.mean(),
                     diff=y.mean() - pl.mean(), ci_lo=ci[0], ci_hi=ci[1], n_events=len(Z), n_pools=Z.pool_id.nunique()))
     EV = pd.DataFrame(out); print(EV.round(4).to_string())
+    E["age_bin"] = pd.cut(E.pool_age_s, [-1, 30, 60, 300, 3600, 1e6]); E["big"] = E.eth >= 5e-4
+    print("by size (>=5e-4 ETH) x pool age:"); print(E.groupby(["big", "age_bin"], observed=True).agg(n=("tx", "size"), pools=("pool_id", "nunique"),
+          r60=("removed_60s", "mean"), pl60=("placebo_p_removed_60s", "mean")).round(3).to_string())
     # farm buys: removal within 60 s by size quintile (no age matching) -- does size matter for the farm?
     fbq = s[s.farm & (s.is_buy == True) & s.pre_rem].copy(); fbq["eth"] = -fbq.q_amt; fbq["r60"] = (fbq.rem_ts - fbq.timestamp) <= 60
     fbq["q"] = pd.qcut(fbq.eth, 5)
