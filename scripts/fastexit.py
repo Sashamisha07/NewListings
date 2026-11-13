@@ -3,7 +3,7 @@
 Sim: cluster_sim.sim (resim) с правилами выхода X*, форк: cluster_fork-харнесс (одна покупка на (пул, вход), продажа на форке каждого блока выхода).
 Стадии: sim | forkprep | fork STAKE SHARD NSHARDS | report | ev
 """
-import os, sys, json, math, time
+import os, sys, json, math, time, glob
 import numpy as np
 import pandas as pd
 
@@ -85,7 +85,7 @@ def stage_forkprep():
     print("units", len(units), "blocks", len(blocks))
 
 
-def run_unit(u, stake):
+def run_unit(u, stake, now_only=False):
     p = u; tok = p["token"]; QT = ZERO if p["quote"] == "ETH" else WETH
     zbuy = p["currency0"] == QT
     res = {"pool_id": u["pool_id"], "entry": u["entry"], "stake_usd": stake, "entry_block": u["entry_block"]}
@@ -116,6 +116,12 @@ def run_unit(u, stake):
                buy_tax=(1 - got / exp) if exp else None)
     if got <= 0: return res
     sp2 = CF.slot0(p["pool_id"])[0]; res["buy_sqrtp_post"] = str(sp2)
+    if now_only:    # продажа сразу после покупки на состоянии входа (с учётом собственного влияния, без чужих сделок между входом и выходом)
+        res["now_active_L"] = CF.liquidity(p["pool_id"])
+        s = C2.do_sell2(p, tok, got, QT)
+        res.update(now_ok=s["ok"], now_reason=s.get("reason"), now_expected=s.get("expected"), now_received=s.get("received"),
+                   now_gas=[(g["gas_used"], g["l1"]) for g in s["gas"] if g.get("ok")])
+        return res
     # продажи: по уникальным блокам выхода
     done = {}
     res["exits"] = {}
@@ -147,21 +153,33 @@ def run_unit(u, stake):
 
 def stage_fork(stake, shard, nsh):
     units = json.load(open(WD + "/units.json"))
-    units = [u for i, u in enumerate(units) if i % nsh == shard]
-    out = f"{WD}/fork_{int(stake)}_{shard}.jsonl"
+    perm = np.random.RandomState(13).permutation(len(units))        # фиксированный случайный порядок: любой префикс = случайная подвыборка
+    units = [units[j] for i, j in enumerate(perm) if i % nsh == shard]
+    rev = len(sys.argv) > 5 and sys.argv[5] == "rev"      # доп. воркер идёт с хвоста своего шарда (другой файл результата)
+    if rev: units = units[::-1]
+    now = len(sys.argv) > 6 and sys.argv[6] == "now"
+    pre = "forknow" if now else "fork"
+    out = f"{WD}/{pre}_{int(stake)}_{shard}{'r' if rev else ''}.jsonl"
     done = set()
     if os.path.exists(out):
         done = {(j["pool_id"], j["entry"]) for j in map(json.loads, open(out)) if "harness_error" not in j}
+    for f2 in glob.glob(f"{WD}/{pre}_{int(stake)}_{shard}*.jsonl"):
+        done |= {(j["pool_id"], j["entry"]) for j in map(json.loads, open(f2)) if "harness_error" not in j}
     todo = [u for u in units if (u["pool_id"], u["entry"]) not in done]
+    if now:
+        ran = set()
+        for f3 in glob.glob(f"{WD}/fork_{int(stake)}_*.jsonl"):
+            ran |= {(j["pool_id"], j["entry"]) for j in map(json.loads, open(f3))}
+        todo = [u for u in todo if (u["pool_id"], u["entry"]) in ran]
     print("todo", len(todo), flush=True)
-    CF.ANVIL_PORT = 8547 + shard; CF.A = f"http://127.0.0.1:{CF.ANVIL_PORT}"
+    CF.ANVIL_PORT = 8547 + shard + (3 if rev else 0) + (6 if now else 0); CF.A = f"http://127.0.0.1:{CF.ANVIL_PORT}"
     pr = CF.start_anvil(int(todo[0]["entry_block"]))
     try:
         for i, u in enumerate(todo):
             t = time.time(); res = None
             for a in range(5):
                 try:
-                    res = run_unit(u, stake); break
+                    res = run_unit(u, stake, now); break
                 except Exception as e:
                     m = repr(e); print("retry", a, m[:150], file=sys.stderr, flush=True)
                     if a == 4 or not any(k in m for k in ("Fork Error", "429", "rpc failed", "Transport", "Connection", "timed out", "Timeout")):
@@ -182,6 +200,10 @@ def fork_rows(stake):
     for f in glob.glob(f"{WD}/fork_{int(stake)}_*.jsonl"):
         for l in open(f):
             j = json.loads(l); J[(j["pool_id"], j["entry"])] = j
+    NOW = {}
+    for f in glob.glob(f"{WD}/forknow_{int(stake)}_*.jsonl"):
+        for l in open(f):
+            j = json.loads(l); NOW[(j["pool_id"], j["entry"])] = j
     rows = []
     for k, u in units.items():
         j = J.get(k)
@@ -202,6 +224,16 @@ def fork_rows(stake):
             pr0 = (int(j["buy_sqrtp"]) / 2 ** 96) ** 2; pr1 = (int(e["sell_sqrtp"]) / 2 ** 96) ** 2
             tokprice = (lambda p: p) if zero_is_tok else (lambda p: 1 / p)
             liq = (e.get("sell_active_L", 0) > 0) or (e.get("sell_total_L", 0) > 0)
+            sr = str(e.get("sell_reason"))
+            cat = "ok" if sold else ("rpc_error" if "failed to get" in sr else ("active_L0_at_exit_own_impact_artifact" if e.get("sell_active_L", 0) == 0 else "other"))
+            nw = NOW.get(k)
+            if nw is not None and nw.get("now_ok") is not None:
+                ng = j["buy_gas_used"] * (j["entry_base_fee"] + PRIO) + (j["buy_l1_fee"] or 0) + sum(gu * (j["entry_base_fee"] + PRIO) + (l1 or 0) for gu, l1 in (nw.get("now_gas") or []))
+                nsold = nw["now_ok"] is True and bool(nw.get("now_received"))
+                o.update(fork_now_result_usd=(int(nw["now_received"] or 0) if nsold else 0) / 1e18 * eu - sw / 1e18 * eu - ng / 1e18 * eu, fork_now_sold=bool(nsold),
+                         fork_now_gas_pct=100 * ng / sw)
+                if nw.get("now_received") and nw.get("now_expected") is not None: pass
+            o["fork_hist_category"] = cat
             o.update(fork_status="entered", fork_reason=None if sold else ("pool_empty_at_exit" if not liq else "sell_failed:" + str(e.get("sell_reason"))[:60]),
                      fork_result_usd=(recv - sw - gas) / 1e18 * eu, fork_sold=bool(sold), fork_liq_at_exit=bool(liq),
                      fork_price_chg_pct=100 * (tokprice(pr1) / tokprice(pr0) - 1), fork_gas_usd=gas / 1e18 * eu,
@@ -230,7 +262,8 @@ def build_trades():
     s["sim_liq_at_exit"] = np.where(ent, s.sim_total_L_exit > 0, np.nan)
     for c in ("fees", "gas"): s[f"sim_{c}_pct"] = 100 * s[f"sim_{c}_usd"] / s.stake_usd
     s.loc[~ent, "sim_result_usd"] = np.nan
-    F = pd.concat([fork_rows(st) for st in STAKES if os.path.exists(f"{WD}/fork_{int(st)}_0.jsonl")])
+    Fs = [fork_rows(st) for st in STAKES if glob.glob(f"{WD}/fork_{int(st)}_*.jsonl")]
+    F = pd.concat(Fs) if Fs else pd.DataFrame(columns=["pool_id", "entry", "stake_usd", "X", "fork_status"])
     T = s.merge(F, on=["pool_id", "entry", "stake_usd", "X"], how="left")
     T["fork_status"] = T.fork_status.fillna("not_run")
     return T
@@ -249,7 +282,16 @@ def stage_report():
                          hold_s=e.sim_hold_s.median()))
         f = g[g.fork_status != "not_run"]
         if len(f):
+            fs = f[f.sim_status == "entered"]; m = met(fs.sim_result_usd)
+            rows.append(dict(model="sim_on_fork_subset", entry=entry, period=per, stake_usd=st, X=X, n_total=len(f), not_enterable=len(f) - m["n"], **m,
+                             sold_share=fs.sim_sold.mean(), liq_at_exit_share=fs.sim_liq_at_exit.mean(), price_chg_median_pct=fs.sim_price_chg_pct.median(),
+                             fees_median_pct=fs.sim_fees_pct.median(), gas_median_pct=fs.sim_gas_pct.median(), impact_median_pct=fs.sim_buy_impact_pct.median(), hold_s=fs.sim_hold_s.median()))
             fe = f[f.fork_status == "entered"]; m = met(fe.fork_result_usd)
+            if "fork_now_result_usd" in fe:
+                fn = fe[fe.fork_now_result_usd.notna()]; mn = met(fn.fork_now_result_usd)
+                rows.append(dict(model="fork_now(sell right after buy, no intervening trades)", entry=entry, period=per, stake_usd=st, X=X, n_total=len(f), not_enterable=len(f) - mn["n"], **mn,
+                                 sold_share=fn.fork_now_sold.mean(), liq_at_exit_share=np.nan, price_chg_median_pct=0.0, fees_median_pct=np.nan,
+                                 gas_median_pct=fn.fork_now_gas_pct.median(), impact_median_pct=np.nan, hold_s=np.nan))
             rows.append(dict(model="fork", entry=entry, period=per, stake_usd=st, X=X, n_total=len(f), not_enterable=len(f) - m["n"], **m,
                              sold_share=fe.fork_sold.mean(), liq_at_exit_share=fe.fork_liq_at_exit.mean(), price_chg_median_pct=fe.fork_price_chg_pct.median(),
                              fees_median_pct=np.nan, gas_median_pct=fe.fork_gas_pct.median(), impact_median_pct=np.nan, hold_s=np.nan))
@@ -258,7 +300,8 @@ def stage_report():
     pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
     print(G.round(3).to_string())
     print("sim not-enterable reasons:", T[(T.sim_status != "entered")].groupby(["entry", "sim_status"]).size().to_dict())
-    print("fork not-enterable:", T[T.fork_status == "not_enterable"].groupby(["entry", "fork_reason"]).size().to_dict())
+    if "fork_hist_category" in T: print("fork hist-exit categories (X=2):", T[(T.X == 2) & (T.fork_status == "entered")].groupby(["entry", "fork_hist_category"]).size().to_dict())
+    if "fork_reason" in T: print("fork not-enterable:", T[T.fork_status == "not_enterable"].groupby(["entry", "fork_reason"]).size().to_dict())
     e = T[T.sim_status == "entered"]
     print("sim vs fork exit block mismatch:", int(((T.sim_exit_block != T.fork_exit_block) & (T.sim_status == "entered") & T.fork_exit_block.notna()).sum()),
           "entry mismatch:", int(((T.sim_entry_block != T.fork_entry_block) & T.fork_entry_block.notna()).sum()))
@@ -273,15 +316,16 @@ def stage_ev():
     scen = {"a_empirical_le60s": ra, "b_min_2s": np.array([2.0]), "c_full_empirical": rall}
     print("reaction n all", len(rall), "<=60s", len(ra), "min", rall.min(), "quantiles<=60", np.percentile(ra, [0, 10, 25, 50, 75]))
     rows = []
-    for model in ("sim", "fork"):
-        res, gas, ok = f"{model}_result_usd", ("sim_gas_usd" if model == "sim" else "fork_gas_usd"), f"{model}_status"
-        for (entry, per, st, X), g in T.groupby(["entry", "period", "stake_usd", "X"]):
+    T["fork_now_status"] = np.where(T.fork_now_result_usd.notna(), "entered", "x") if "fork_now_result_usd" in T else "x"
+    T["fork_now_gas_usd"] = T.fork_now_gas_pct * T.stake_usd / 100 if "fork_now_gas_pct" in T else np.nan
+    T["onfork"] = T.fork_status != "not_run"
+    for model, res, gas, ok, sub in (("sim", "sim_result_usd", "sim_gas_usd", "sim_status", False), ("sim_on_fork_subset", "sim_result_usd", "sim_gas_usd", "sim_status", True),
+                                     ("fork_now", "fork_now_result_usd", "fork_now_gas_usd", "fork_now_status", True)):
+        TT = T[T.onfork] if sub else T
+        for (entry, per, st, X), g in TT.groupby(["entry", "period", "stake_usd", "X"]):
             e = g[g[ok] == "entered"]
             if not len(e): continue
-            H = e.sim_hold_s.median() if model == "sim" else None
-            if model == "fork":     # фактическое удержание = блоки * время блока (одинаково для sim)
-                H = g.sim_hold_s.dropna().median()
-            assert g.sim_hold_s.dropna().nunique() <= 1 or True
+            H = g.sim_hold_s.dropna().median()          # фактическое удержание = число блоков * время блока
             for name, r in scen.items():
                 p = float((r > H).mean())          # выход ДО удаления ликвидности (при равенстве — пессимистично: удалили)
                 loss = -e.stake_usd - e[gas]
