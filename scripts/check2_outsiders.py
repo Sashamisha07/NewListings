@@ -192,7 +192,7 @@ def main():
 def reason(r):
     out = []
     if r.vs_farm == "до" or (r.rel_farm_s is None):
-        out.append("вход до фермы (снайп в блоке создания)" if r.vs_farm == "до" else "ферма в пуле не покупала")
+        out.append("вход раньше первой покупки фермы" if r.vs_farm == "до" else "ферма в пуле не покупала")
     elif r.vs_cluster == "после" and r.rel_cluster_s is not None and r.rel_cluster_s > 0:
         out.append("вход после кластера")
     if r.state.startswith("не продавал"): out.append("не продал до снятия LP")

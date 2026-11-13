@@ -334,6 +334,8 @@ def c_tables(op):
 def stage_report():
     op = operator()
     S = pd.read_csv(WD + "/sim_P.csv")
+    if "status_detail" not in S: S["status_detail"] = np.nan
+    S = S.drop(columns=["quote"]).merge(op[["pool_id", "quote"]], on="pool_id")
     F, Fd = fork_table()
     C = c_tables(op)
     S["entry_ts_sim"] = S.entry_ts
