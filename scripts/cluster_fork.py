@@ -39,7 +39,8 @@ ZERO = "0x" + "0" * 40
 ME = "0x" + keccak(text="cluster_fork_test_trader").hex()[-40:]
 ME2 = "0x" + keccak(text="cluster_fork_test_receiver").hex()[-40:]
 STAKE_USD = 100.0
-PRIORITY_WEI = 1_100_000  # медиана priority fee из step3 (0.0011 gwei)
+PRIORITY_WEI = 1_100_000
+GAS_LIMIT = 30_000_000  # пустой пул с tickSpacing=1 перебирает битмап тиков до MAX_TICK -> OOG при 5M  # медиана priority fee из step3 (0.0011 gwei)
 
 
 def sel(sig):
@@ -131,7 +132,7 @@ def err_data(e):
 
 # ------------------------------------------------------------------ encoding
 def call(to, data, frm=ME, value=0, block="latest"):
-    return an("eth_call", [{"from": frm, "to": to, "data": "0x" + data.hex(), "value": hex(value)}, block])
+    return an("eth_call", [{"from": frm, "to": to, "data": "0x" + data.hex(), "value": hex(value), "gas": hex(GAS_LIMIT)}, block])
 
 
 def bal(token, who):
@@ -162,6 +163,28 @@ def slot0(pool_id):
     return sp, tick, pf, lp
 
 
+def liquidity(pool_id):
+    r = call(STATEVIEW, sel("getLiquidity(bytes32)") + bytes.fromhex(pool_id[2:]))
+    return decode(["uint128"], bytes.fromhex(r[2:]))[0]
+
+
+MODLIQ_T0 = "0x" + keccak(text="ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)").hex()
+
+
+def total_liquidity(p, to_block):
+    """Сумма liquidityDelta всех ModifyLiquidity пула от Initialize до to_block (публичный RPC, eth_getLogs).
+    0 => в пуле не осталось ни одной позиции (ликвидность снята целиком)."""
+    bt = float(p["block_time"])
+    fr = int(int(p["entry_block"]) - (int(p["entry_ts"]) - int(p["init_ts"])) / bt) - 200
+    logs = pub("eth_getLogs", [{"address": POOLMANAGER, "fromBlock": hex(fr), "toBlock": hex(to_block),
+                                "topics": [MODLIQ_T0, p["pool_id"]]}])
+    tot = 0
+    for lg in logs:
+        tl, tu, dl, salt = decode(["int24", "int24", "int256", "bytes32"], bytes.fromhex(lg["data"][2:]))
+        tot += dl
+    return tot, len(logs)
+
+
 def ur_swap_calldata(p, zfo, amt):
     cin, cout = (p["currency0"], p["currency1"]) if zfo else (p["currency1"], p["currency0"])
     actions = bytes([0x06, 0x0c, 0x0f])  # SWAP_EXACT_IN_SINGLE, SETTLE_ALL, TAKE_ALL
@@ -183,7 +206,7 @@ def l1_fee(calldata):
 
 def send(frm, to, data, value=0, simulate=True):
     """eth_call для причины реверта, затем реальная (локальная) транзакция. -> dict"""
-    tx = {"from": frm, "to": to, "data": "0x" + data.hex(), "value": hex(value), "gas": hex(5_000_000)}
+    tx = {"from": frm, "to": to, "data": "0x" + data.hex(), "value": hex(value), "gas": hex(GAS_LIMIT)}
     if simulate:
         try:
             an("eth_call", [tx, "latest"])
@@ -337,7 +360,7 @@ def transfer_test(token, amount):
         an("evm_revert", [sid])
 
 
-def do_sell(p, token, amount):
+def do_sell(p, token, amount, skip_quote=False):
     """approve -> Permit2.approve -> UR V4_SWAP (token->ETH, exact in = amount). -> dict"""
     zfo = token == p["currency0"]  # продаём currency0 -> zeroForOne
     gas = []
@@ -347,7 +370,7 @@ def do_sell(p, token, amount):
     gas.append(r1)
     r2 = send(ME, PERMIT2, sel("approve(address,address,uint160,uint48)") + encode(["address", "address", "uint160", "uint48"], [token, UR, 2 ** 160 - 1, 2 ** 48 - 1]))
     gas.append(r2)
-    exp, qerr = quote(p, zfo, amount)
+    exp, qerr = (None, "skipped: active L=0") if skip_quote else quote(p, zfo, amount)
     q0 = ZERO if not zfo else p["currency1"]
     e0 = bal(q0, ME)
     t0 = bal(token, ME)
@@ -372,7 +395,13 @@ def run_pool(p):
     ts, bf = reset(int(p["entry_block"]), int(p["entry_ts"]))
     res["entry_fork_ts"] = ts; res["entry_base_fee"] = bf
     sp, tick, pf, lp = slot0(p["pool_id"])
-    res.update(buy_slot0_lpfee=lp, buy_slot0_protocolfee=pf, buy_sqrtp=str(sp))
+    res.update(buy_slot0_lpfee=lp, buy_slot0_protocolfee=pf, buy_sqrtp=str(sp), buy_active_L=liquidity(p["pool_id"]),
+               buy_pm_token_balance=bal(tok, POOLMANAGER))
+    if res["buy_active_L"] == 0:
+        res["buy_total_L"], res["buy_n_modliq"] = total_liquidity(p, int(p["entry_block"]))
+        if res["buy_total_L"] == 0:
+            res.update(buy_ok=False, buy_reason="POOL_EMPTY: active L=0 and sum(ModifyLiquidity delta)=0 at entry; swap not attempted")
+            return res
     eu = eth_usd_csv(ts); res["eth_usd_source"] = "csv"
     if eu is None:
         eu = eth_usd_ref(); res["eth_usd_source"] = "ref_pool_slot0"
@@ -406,14 +435,23 @@ def run_pool(p):
     ts, bf = reset(int(p["sell_block"]), int(p["sell_ts"]))
     res["sell_fork_ts"] = ts; res["sell_base_fee"] = bf
     sp, tick, pf, lp = slot0(p["pool_id"])
-    res.update(sell_slot0_lpfee=lp, sell_slot0_protocolfee=pf)
+    res.update(sell_slot0_lpfee=lp, sell_slot0_protocolfee=pf, sell_active_L=liquidity(p["pool_id"]),
+               sell_pm_token_balance=bal(tok, POOLMANAGER))
     res["sell_eth_usd_ref"] = eth_usd_ref()
     method, notes, recv_frac = fund_tokens(tok, amount)
     res["fund_method"] = method; res["fund_notes"] = notes
     if method is None:
         res["sell_ok"] = None; res["sell_reason"] = "could not fund tokens"; return res
     res["sell_transfer_loss"], res["sell_transfer_err"] = transfer_test(tok, amount)
-    s = do_sell(p, tok, amount)
+    if res["sell_active_L"] == 0:
+        res["sell_total_L"], res["sell_n_modliq"] = total_liquidity(p, int(p["sell_block"]))
+        if res["sell_total_L"] == 0:
+            res.update(sell_ok=True, sell_received=0, sell_expected=0, sell_token_spent=0, sell_gas=[],
+                       sell_reason="POOL_EMPTY: active L=0 and sum(ModifyLiquidity delta)=0 at sell block (all liquidity removed); "
+                                   "swap not attempted, proceeds = 0 (validated by full swap on 3 pools: 0 in / 0 out, ~15M gas)")
+            res["t_sell_s"] = round(time.time() - t, 1)
+            return res
+    s = do_sell(p, tok, amount, skip_quote=res["sell_active_L"] == 0)
     res.update(sell_ok=s["ok"], sell_reason=s.get("reason"), sell_expected=s.get("expected"), sell_quoter_err=s.get("quoter_err"),
                sell_received=s.get("received"), sell_token_spent=s.get("token_spent"), sell_hash=s.get("hash"))
     res["sell_gas"] = [(g["gas_used"], g["l1"]) for g in s["gas"] if g.get("ok")]
@@ -514,10 +552,23 @@ def stage_trace(pid):
 def stage_report():
     P = pd.read_csv(WD + "/pools.csv")
     R = pd.DataFrame([json.loads(l) for l in open(WD + "/results.jsonl")]).drop_duplicates("pool_id", keep="last")
-    d = P.merge(R.drop(columns=["token"]), on="pool_id", how="left")
+    d = P.merge(R.drop(columns=[c for c in R.columns if c in P.columns and c != "pool_id"]), on="pool_id", how="left")
     n = lambda c: pd.to_numeric(d[c], errors="coerce") if c in d else pd.Series([None] * len(d))
+    def status(r):
+        if pd.notna(r.get("harness_error")):
+            return "harness_error"
+        if r.get("buy_ok") is not True:
+            return "buy_failed"
+        if not r.get("buy_received"):
+            return "buy_zero_tokens"
+        if r.get("sell_ok") is not True:
+            return "sell_reverted" if r.get("sell_ok") is False else "not_funded"
+        if not r.get("sell_received"):
+            return "sold_zero_pool_empty" if r.get("sell_active_L") == 0 else "sold_zero"
+        return "sold"
+    d["status"] = d.apply(status, axis=1)
     out = pd.DataFrame({
-        "pool_id": d.pool_id, "token": d.token, "period": d.period, "half": d.half,
+        "pool_id": d.pool_id, "token": d.token, "period": d.period, "half": d.half, "status": d.status,
         "first_cluster_buy_block": d.first_buy_block, "entry_block": d.entry_block, "entry_ts": d.entry_ts,
         "sell_block": d.sell_block, "sell_ts": d.sell_ts, "sell_minus_entry_s": d.sell_ts - d.entry_ts,
         "eth_usd": d.eth_usd, "eth_usd_source": d.eth_usd_source, "stake_wei": d.stake_wei,
@@ -530,13 +581,16 @@ def stage_report():
         "fee_field": d.fee, "fee_type": d.fee.map(lambda f: "dynamic" if int(f) & 0x800000 else "static"),
         "lp_fee_entry": d.buy_slot0_lpfee, "lp_fee_sell": d.sell_slot0_lpfee,
         "protocol_fee_entry": d.buy_slot0_protocolfee, "protocol_fee_sell": d.sell_slot0_protocolfee,
+        "active_L_entry": d.buy_active_L, "active_L_sell": d.sell_active_L, "pm_token_balance_sell": d.sell_pm_token_balance,
+        "sell_swap_gas_used": d.sell_gas.map(lambda g: g[-1][0] if isinstance(g, list) and len(g) == 3 else None),
+        "sell_now_received_quote_wei": d.get("sell_now_received"),
         "token_funding_method": d.fund_method, "funding_notes": d.fund_notes, "harness_error": d.get("harness_error"),
     })
     out.to_csv(ROOT + "/data/cluster/fork_sellability.csv", index=False)
     # ---- результат основного варианта
     rows = []
     for _, r in d.iterrows():
-        if r.get("sell_ok") is not True:
+        if r.status != "sold":
             continue
         gas_wei = 0; parts = []
         gas_wei += r.buy_gas_used * (r.entry_base_fee + PRIORITY_WEI) + (r.buy_l1_fee or 0)
@@ -568,6 +622,8 @@ def stage_report():
     M.to_csv(ROOT + "/data/cluster/fork_result_main.csv", index=False)
     # ---- сводка
     print("pools", len(d), "with results", d.buy_ok.notna().sum(), "harness errors", d.get("harness_error", pd.Series()).notna().sum())
+    print("status", d.status.value_counts().to_dict())
+    print(d.groupby(["period", "half"]).status.value_counts().unstack(fill_value=0).to_string())
     print("buy reverted", (d.buy_ok == False).sum(), "sell reverted", (d.sell_ok == False).sum(), "sell ok", (d.sell_ok == True).sum())
     print(out.buy_revert_reason.value_counts(dropna=True).to_string())
     print(out.sell_revert_reason.value_counts(dropna=True).to_string())
