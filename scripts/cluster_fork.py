@@ -190,7 +190,17 @@ def send(frm, to, data, value=0, simulate=True):
         except RpcError as e:
             return {"ok": False, "reason": decode_revert(err_data(e)) if err_data(e) else str(e)[:200]}
     h = an("eth_sendTransaction", [tx])
-    rc = an("eth_getTransactionReceipt", [h])
+    rc = None
+    for _ in range(50):  # automine асинхронный: до майнинга anvil спрашивает квитанцию у апстрима (403) — ждём
+        try:
+            rc = an("eth_getTransactionReceipt", [h])
+        except RpcError:
+            rc = None
+        if rc:
+            break
+        time.sleep(0.2)
+    if not rc:
+        raise RuntimeError("Transport: no receipt " + h)
     ok = int(rc["status"], 16) == 1
     return {"ok": ok, "hash": h, "gas_used": int(rc["gasUsed"], 16), "egp": int(rc["effectiveGasPrice"], 16),
             "reason": None if ok else "reverted onchain (sim ok)", "l1": l1_fee(data)}
@@ -413,6 +423,19 @@ def run_pool(p):
     return res
 
 
+def run_pool_retry(p, tries=5):
+    """Публичный RPC иногда отвечает 403 «Archive requests require a personal token» / 429: повторяем пул целиком."""
+    for a in range(tries):
+        try:
+            r = run_pool(p); r["attempts"] = a + 1; return r
+        except Exception as e:
+            msg = repr(e)
+            print("pool retry", a, msg[:200], file=sys.stderr, flush=True)
+            if a == tries - 1 or not any(k in msg for k in ("Fork Error", "personal token", "429", "rpc failed", "Transport")):
+                return {"pool_id": p["pool_id"], "token": p["token"], "harness_error": msg[:400], "attempts": a + 1}
+            time.sleep(30 * (a + 1))
+
+
 def start_anvil(block):
     log = open(WD + "/anvil.log", "a")
     pr = subprocess.Popen([os.path.expanduser("~/.foundry/bin/anvil"), "--fork-url", RPC, "--fork-block-number", str(block),
@@ -443,10 +466,7 @@ def stage_run(only=None, n=None):
     try:
         for i, (_, p) in enumerate(todo.iterrows()):
             t = time.time()
-            try:
-                res = run_pool(p.to_dict())
-            except Exception as e:
-                res = {"pool_id": p.pool_id, "token": p.token, "harness_error": repr(e)[:400]}
+            res = run_pool_retry(p.to_dict())
             res["t_total_s"] = round(time.time() - t, 1)
             with open(out, "a") as f:
                 f.write(json.dumps(res, default=str) + "\n")
@@ -460,7 +480,7 @@ def stage_trace(pid):
     P = pd.read_csv(WD + "/pools.csv"); p = P[P.pool_id.str.startswith(pid)].iloc[0].to_dict()
     pr = start_anvil(int(p["entry_block"]))
     try:
-        res = run_pool(p)
+        res = run_pool_retry(p)
         tr = {}
         # перезапуск, чтобы получить трассы: покупка
         reset(int(p["entry_block"]), int(p["entry_ts"]))
@@ -533,8 +553,18 @@ def stage_report():
     simf = ROOT + "/data/cluster/sim_trades.csv"
     if os.path.exists(simf):
         S = pd.read_csv(simf)
-        print("sim_trades.csv columns:", S.columns.tolist()[:40])
-        M.attrs["sim"] = True
+        S = S[(S.D == 3) & (S.stake_usd == 100) & (S.rule == "C300")]
+        S = S.sort_values("period").drop_duplicates("pool_id")  # пул из перекрытия 11-10 — одна строка
+        S = S[["pool_id", "status", "entry_block", "exit_block", "tokens_bought", "proceeds_usd", "result_usd"]].rename(
+            columns={"status": "sim_status", "entry_block": "sim_entry_block", "exit_block": "sim_exit_block",
+                     "tokens_bought": "sim_tokens_bought", "proceeds_usd": "sim_proceeds_usd", "result_usd": "sim_result_usd"})
+        if len(M):
+            M = M.merge(S, on="pool_id", how="left")
+            print("sim compare: n", M.sim_result_usd.notna().sum(), "fork sum", M.result_usd.sum().round(2),
+                  "sim sum (same pools)", M.sim_result_usd.sum().round(2), "corr", M[["result_usd", "sim_result_usd"]].corr().iloc[0, 1].round(3))
+            print("entry block equal", (M.sim_entry_block == d.set_index("pool_id").loc[M.pool_id, "entry_block"].values).mean())
+    else:
+        print("sim_trades.csv отсутствует — сравнение пропущено")
     M.to_csv(ROOT + "/data/cluster/fork_result_main.csv", index=False)
     # ---- сводка
     print("pools", len(d), "with results", d.buy_ok.notna().sum(), "harness errors", d.get("harness_error", pd.Series()).notna().sum())
@@ -552,6 +582,9 @@ def stage_report():
     if len(M):
         print(M.groupby(["period", "half"]).apply(summ).round(3).to_string())
         print(summ(M).round(3).to_dict())
+        if "sim_result_usd" in M:
+            Z = M.dropna(subset=["sim_result_usd"]).copy(); Z["result_usd"] = Z.sim_result_usd
+            print("SIM same pools:"); print(Z.groupby(["period", "half"]).apply(summ).round(3).to_string())
 
 
 if __name__ == "__main__":
