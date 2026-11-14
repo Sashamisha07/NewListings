@@ -15,6 +15,8 @@ shadow.exit_variants_s — те же формулы для каждого X_v; �
    входом на изменённом пуле, наша продажа в конце X − 1. Газ — медианы исследования × base fee блока.
 Газ к Quoter-результату: eth_estimateGas покупки × 2 (продажа принята равной покупке) × (base fee B + priority);
 approve/Permit2 и L1-комиссия не учитываются (на этапе 1 вместе ≈ $0,001).
+Окно liq_win (shadow.liq_window_*_s): первое снятие в блоках [B + 30, B + 50] включительно (6–10 с после входа) — для
+каждого сигнала, независимо от выхода; время — от метки блока B.
 Снятие ликвидности: ModifyLiquidity пула с отрицательной дельтой в блоках [B, X) — после нашей покупки и до
 продажи (для каждого X); отдельно — в (S, B), то есть до входа. Плюс активная L (StateView) на конце B − 1 и X − 1.
 """
@@ -26,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .chain import ChainState, LogDecoder, RpcClient, get_logs, normalize_log
-from .config import Config
+from .config import Config, Network
 from .latency import block_ts_ms
 from .model import LiquidityModified, OperatorPool, PoolInitialized, Swapped, TxRef
 from .simref import SimReference
@@ -45,15 +47,27 @@ class Window:
     stake_wei: int
     est_gas: int | None
     variants: tuple[tuple[float, int], ...] = ()  # (секунд после сигнала, блок X_v)
+    liq_win: tuple[int, int] | None = None  # блоки [lo, hi] включительно: окно «снятие через 6–10 с после входа»
 
     @property
     def last_block(self) -> int:
-        return max([self.exit_block] + [x for _, x in self.variants])
+        return max([self.exit_block] + [x for _, x in self.variants] + ([self.liq_win[1]] if self.liq_win else []))
 
 
 def liquidity_removals(mods: list[LiquidityModified], lo: int, hi: int) -> list[LiquidityModified]:
     """ModifyLiquidity с отрицательной дельтой в блоках [lo, hi)."""
     return [m for m in mods if lo <= m.pos.block < hi and m.liquidity_delta < 0]
+
+
+def liq_window_blocks(net: Network, entry_block: int, from_s: float, to_s: float) -> tuple[int, int]:
+    """Окно снятия ликвидности после входа B: блоки B + ceil(from_s / время блока) … B + ceil(to_s / время блока), обе границы
+    включительно (0,2 с, 6–10 с: B+30 … B+50; блок B + k имеет метку B + k · 0,2 с)."""
+    return (entry_block + net.seconds_to_blocks(from_s, entry_block), entry_block + net.seconds_to_blocks(to_s, entry_block))
+
+
+def liquidity_removals_in(mods: list[LiquidityModified], lo: int, hi: int) -> list[LiquidityModified]:
+    """ModifyLiquidity с отрицательной дельтой в блоках [lo, hi] (обе границы включительно)."""
+    return liquidity_removals(mods, lo, hi + 1)
 
 
 def sim_pool_dict(pool: OperatorPool, init_ts: int, decimals: int) -> dict[str, Any]:
@@ -104,7 +118,7 @@ class Evaluator:
                          [x for x in xs if x in hx])
         common = {"eth_usd": eth_usd, "quote_tokens": str(tokens) if tokens is not None else None,
                   "l_entry": str(self.state.liquidity(w.pool.pool_id, pre_b)), "liq_removed_before_entry": int(bool(before)),
-                  "entry_ts": hb["timestamp"]}
+                  "entry_ts": hb["timestamp"]} | self._liq_window(w, mods, hb)
         res = {x: self._exit(w, x, hb, hx[x], swaps, mods, tokens, eth_usd, zfo) | sims.get(x, {}) for x in hx}
         out: dict[str, Any] = common | (res[w.exit_block] if w.exit_block in res else {"exit_status": "entry_after_exit"})
         out["variants"] = {s: res.get(x, {"exit_status": "entry_after_exit"}) | {"exit_block": x} for s, x in w.variants}
@@ -126,6 +140,15 @@ class Evaluator:
             "liq_removed_after_entry_ms": (self._header(rem[0].pos.block)["ts_ms"] - hb["ts_ms"]) if rem else None,
             "n_window_swaps": sum(1 for s in swaps if w.entry_block <= s.pos.block < x), "exit_ts": hx["timestamp"],
         }
+
+    def _liq_window(self, w: Window, mods: list[LiquidityModified], hb: dict[str, Any]) -> dict[str, Any]:
+        """Первое снятие ликвидности в окне w.liq_win: блок и время после метки блока входа B, мс."""
+        if w.liq_win is None:
+            return {}
+        rem = liquidity_removals_in(mods, *w.liq_win)
+        return {"liq_win_from_block": w.liq_win[0], "liq_win_to_block": w.liq_win[1], "liq_win_removed": int(bool(rem)),
+                "liq_win_block": rem[0].pos.block if rem else None,
+                "liq_win_after_entry_ms": (self._header(rem[0].pos.block)["ts_ms"] - hb["ts_ms"]) if rem else None}
 
     def _header(self, block: int) -> dict[str, Any]:
         h = self.rpc.call("eth_getBlockByNumber", [hex(block), False])

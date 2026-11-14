@@ -88,7 +88,7 @@ cluster = [
 
 [trading]
 key_env = "BOT_PRIVATE_KEY"            # приватный ключ live — только из этой переменной окружения
-entry_delay_target_s = 3.0        # цель: покупка не позже 3 с после блока сигнала
+entry_delay_target_s = 0.8        # только replay: покупка в блоке S + ceil(0,8 / 0,2) = S + 4 (измерено в shadow: S+3 у 9, S+4 у 31 из 41); `nlbot replay --entry-delay-s`
 buy_slippage_bps = 300            # amountOutMinimum = котировка Quoter * (1 - 3%)
 sell_min_out_wei = 0              # продажа подготовлена заранее и выходит по любой цене (защита — стопы risk)
 exit_after_signal_s = 8.0         # продажа первой в блоке X = S + exit_after_signal_s / block_time_s после блока сигнала S;
@@ -158,4 +158,8 @@ historical_feed_ms = 300.0        # исторический реплей: пр�
 sim = true                        # ожидание sim (scripts/cluster_sim.py, нужны зависимости [replay])
 sntp_server = "pool.ntp.org"      # одна SNTP-сверка часов при старте ("" — не проверять)
 # доп. варианты выхода «через N с после сигнала» для оценки (таблица shadow_exits, nlbot report --exits-csv); [] — только основной
-exit_variants_s = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+exit_variants_s = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 12.0]
+# окно «снятие ликвидности через 6–10 с после нашего входа B»: блоки B + ceil(from/block_time) … B + ceil(to/block_time) включительно
+# (0,2 с: B+30 … B+50). Пишется в журнал для каждого сигнала независимо от выбранного выхода (колонки liq_win_*)
+liq_window_from_s = 6.0
+liq_window_to_s = 10.0

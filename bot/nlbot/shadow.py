@@ -3,8 +3,8 @@
 Поток: feed (WS newHeads + logs, HTTP запасной канал) -> детектор -> на сигнал: решение risk (без принуждения:
 что сделал бы бот), стадии готовности (readiness), блок гипотетического входа B (latency.entry_block) и выхода
 X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, entry_after_exit) и вариантов X_v
-(shadow.exit_variants_s). Когда голова доходит до max(X, X_v) + 2, оценка (hypo.Evaluator) идёт в отдельном
-потоке, результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»).
+(shadow.exit_variants_s). Когда голова доходит до max(X, X_v, конец окна liq_win) + 2, оценка идёт в отдельном потоке
+(shadow_eval.EvalQueue), результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Позиция risk освобождается по X.
 Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
 Остановка: stop (SIGINT/SIGTERM из cli), --seconds или kill-файл (kill switch). Транзакции не отправляются.
 Исторический реплей (run_historical): тот же путь по логам прошедших блоков; метки «получено» — локальные,
@@ -16,8 +16,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from typing import Any
 
 from .chain import ChainState, LogDecoder, RpcClient, get_logs, normalize_log
@@ -26,26 +24,17 @@ from .config import Config
 from .detector import Detector
 from .feed import FeedItem, FeedStats, HistoricalFeed, LiveFeed
 from .history import History
-from .hypo import Evaluator, Window
+from .hypo import Evaluator, Window, liq_window_blocks
 from .journal import Journal
 from .latency import block_ts_ms, entry_block
 from .model import LiquidityModified, OperatorPool, PoolInitialized, Signal, TxRef
 from .readiness import ReadyProbe, now_ms
-from .risk import Outcome, RiskManager, entry_vs_exit, exit_block
+from .risk import RiskManager, entry_vs_exit, exit_block
+from .shadow_eval import MODE, EvalQueue, Pending
 from .simref import SimReference
 from .strategy import load_strategy
 
 log = logging.getLogger(__name__)
-MODE = "shadow"
-
-
-@dataclass
-class Pending:
-    row_id: int
-    signal_id: int
-    window: Window
-    entered: bool
-    future: Future[dict[str, Any]] | None = None
 
 
 def rss_mb() -> float | None:
@@ -69,10 +58,8 @@ class Shadow:
         self.dec = LogDecoder(cfg)
         self.risk = RiskManager(cfg.risk, enforce=False)
         self.probe = ReadyProbe(cfg, self.rpc, self.state)
-        self.eval = Evaluator(cfg, self.rpc, self.state, self._load_sim())
+        self.queue = EvalQueue(cfg, journal, self.risk, Evaluator(cfg, self.rpc, self.state, self._load_sim()))
         self.hist = History(cfg)
-        self.workers = ThreadPoolExecutor(1, thread_name_prefix="eval")
-        self.pending: list[Pending] = []
         self.deltas = HeadDeltas()
         self.run_id = 0
         self.head = self.heads = 0
@@ -113,13 +100,7 @@ class Shadow:
         self._t_funding = time.time()
 
     def _finish(self, reason: str, stats: FeedStats) -> None:
-        for p in self.pending:
-            if p.future is not None:
-                self._collect(p, wait=True)
-            else:
-                self.j.update("shadow", p.row_id, status="aborted_on_stop")
-        self.pending.clear()
-        self.workers.shutdown(wait=True)
+        self.queue.finish()
         st = self.detector.stats
         self.j.update("runs", self.run_id, stopped_ts=time.time(), stop_reason=reason, head_end=self.head, heads=self.heads,
                       signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order, ws_connects=stats.ws_connects,
@@ -157,9 +138,7 @@ class Shadow:
         for it in feed.items(lo, hi):
             self.head = it.block
             self._on_log(it)
-            for p in list(self.pending):
-                p.future = self.workers.submit(self.eval.evaluate, p.window)
-                self._collect(p, wait=True)
+            self.queue.run_all_now()
         self._finish("historical range done" if not self.stop.is_set() else "stop signal", feed.stats)
 
     # ---------- события
@@ -170,11 +149,7 @@ class Shadow:
         self.base_fee = int(it.data.get("baseFeePerGas") or "0x0", 16)
         if it.recv_ms is not None and exact and it.channel == "ws":
             self.deltas.add(it.recv_ms, ts_ms)
-        for p in self.pending:
-            if p.future is None and n >= p.window.last_block + 2:
-                p.future = self.workers.submit(self.eval.evaluate, p.window)
-        for p in [p for p in self.pending if p.future is not None and p.future.done()]:
-            self._collect(p)
+        self.queue.on_head(n)
         self.detector.prune(n - self.sh.pending_init_max_blocks)
         now = time.time()
         if now - self._t_funding >= self.sh.funding_refresh_s:
@@ -256,35 +231,9 @@ class Shadow:
         log.info("SIGNAL pool %s block %d (%s): recv->ready %.0f ms, entry %d exit %d, risk %s", sig.pool.pool_id, sig.block, it.channel,
                  r.signed_ms - recv, b, x, dec.reason)
         w = Window(sig.pool, sig.block, sig.swap.pos.tx_index, ts_ms, b, x, stake_wei, r.est_gas,
-                   tuple((v, exit_block(net, sig.block, v)) for v in self.sh.exit_variants_s))
-        self.pending.append(Pending(row, sid, w, dec.allowed))
-
-    def _collect(self, p: Pending, wait: bool = False) -> None:
-        assert p.future is not None
-        self.pending.remove(p)
-        try:
-            res = p.future.result(timeout=120 if wait else 0)
-        except Exception as e:  # noqa: BLE001  ошибка оценки одной строки не останавливает shadow
-            log.error("evaluation of row %d failed: %s", p.row_id, e)
-            self.j.update("shadow", p.row_id, status="error", error=str(e)[:300])
-            if p.entered:
-                self.risk.open_trade = None
-            return
-        variants: dict[float, dict[str, Any]] = res.pop("variants")
-        status = "done" if res.pop("exit_status") == "evaluated" else "entry_after_exit"
-        for v, vr in variants.items():
-            self.j.insert("shadow_exits", shadow_id=p.row_id, exit_after_signal_s=v, **vr)
-        stops: list[str] = []
-        if p.entered and status == "done":
-            fact = res["hyp_net_usd"] if res["hyp_net_usd"] is not None else (res["hyp_gross_usd"] or 0.0)
-            o = Outcome(p.signal_id, float(res["exit_ts"]), self.cfg.risk.stake_usd, fact, res.get("sim_usd"), True,
-                        liquidity_removed=bool(res["liq_removed"]))
-            stops = self.risk.on_close(o)
-            for s in stops:
-                self.j.risk_event(o.closed_ts, MODE, "would_halt", s, p.signal_id)
-        self.j.update("shadow", p.row_id, status=status, stops=";".join(stops) or None, **res)
-        log.info("evaluated row %d: quoter net %s $, sim %s $, liquidity removed %s, stops %s", p.row_id, res["hyp_net_usd"],
-                 res.get("sim_usd"), res["liq_removed"], stops or "-")
+                   tuple((v, exit_block(net, sig.block, v)) for v in self.sh.exit_variants_s),
+                   liq_window_blocks(net, b, self.sh.liq_window_from_s, self.sh.liq_window_to_s))
+        self.queue.add(Pending(row, sid, w, dec.allowed))
 
     def _synthetic(self, it: FeedItem, ts_ms: float, exact: bool) -> None:
         """Синтетика: свежий заголовок как «сигнал» по известному пулу — те же стадии на живом блоке, без оценки результата."""
@@ -305,7 +254,7 @@ class Shadow:
         d, st = self.deltas.take(), self.detector.stats
         self.j.insert("heartbeat", run_id=self.run_id, ts=time.time(), head=self.head, heads=self.heads, channel=fs.channel,
                       d_n=d["n"], d_min=d["min"], d_p50=d["p50"], d_p90=d["p90"], d_max=d["max"], ws_connects=fs.ws_connects,
-                      ws_drops=fs.ws_drops, gaps=fs.gaps, rss_mb=rss_mb(), pending=len(self.pending), signals=st.signals,
+                      ws_drops=fs.ws_drops, gaps=fs.gaps, rss_mb=rss_mb(), pending=len(self.queue.pending), signals=st.signals,
                       pools=st.pools_accepted, out_of_order=st.out_of_order)
         log.info("heartbeat head %d heads %d channel %s recv-ts p50 %s ms, pools %d signals %d, rss %.0f MB", self.head, self.heads,
                  fs.channel, None if d["p50"] is None else round(d["p50"]), st.pools_accepted, st.signals, rss_mb() or 0)

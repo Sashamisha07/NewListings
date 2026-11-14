@@ -28,7 +28,7 @@ def test_exit_block_slow_period(cfg: Config) -> None:
 
 def test_config_exit_rule(cfg: Config) -> None:
     assert cfg.trading.exit_after_signal_s > 0
-    assert cfg.shadow.exit_variants_s == (3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+    assert cfg.shadow.exit_variants_s == (3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 12.0)
 
 
 def test_entry_vs_exit() -> None:

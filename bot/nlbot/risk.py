@@ -114,6 +114,11 @@ class RiskManager:
         self.open_trade = trade_id
         self.turnover_usd += stake_usd
 
+    def release_position(self, trade_id: int) -> None:
+        """Позиция закрыта по времени (блок выхода X пройден), результат ещё считается: вход следующему сигналу открыт."""
+        if self.open_trade == trade_id:
+            self.open_trade = None
+
     def on_liquidity_removed(self, trade_id: int, ts: float) -> str:
         """Ликвидность снята до выхода: стоп сразу; вызывающий должен немедленно продать."""
         self.halt(STOP_LIQUIDITY, ts, trade_id)

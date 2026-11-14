@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -23,8 +24,11 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def cmd_replay(cfg: Config, a: argparse.Namespace) -> int:
-    from .replay import journal_and_risk, run_replay, write_outputs
+    from .replay import run_replay
+    from .replay_output import journal_and_risk, write_outputs
 
+    if a.entry_delay_s is not None:
+        cfg = replace(cfg, trading=replace(cfg.trading, entry_delay_target_s=a.entry_delay_s))
     jobs, targets, det = run_replay(cfg, a.limit)
     j = Journal(cfg.journal_path)
     rows = journal_and_risk(cfg, jobs, targets, j)
@@ -133,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("replay", help="исторические пулы на anvil-форке")
     r.add_argument("--limit", type=int, default=None, help="только первые N пулов (отладка)")
+    r.add_argument("--entry-delay-s", type=float, default=None, help="вход от блока сигнала, с (по умолчанию trading.entry_delay_target_s)")
     s = sub.add_parser("shadow", help="живая сеть без сделок: сигналы, задержка, гипотетический результат")
     s.add_argument("--seconds", type=float, default=None, help="остановиться через столько секунд (по умолчанию — до SIGINT/SIGTERM/kill)")
     s.add_argument("--from-block", type=int, default=None, help="исторический реплей живого режима: первый блок")

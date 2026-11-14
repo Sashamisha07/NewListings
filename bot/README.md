@@ -22,6 +22,7 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 |---|---|
 | Replay: исторические пулы на anvil-форке, журнал и CSV в `data/bot/` | `var/venv/bin/nlbot replay` |
 | Replay первых N пулов (отладка) | `var/venv/bin/nlbot replay --limit 3` |
+| Replay с другой задержкой входа (с от блока сигнала; по умолчанию `trading.entry_delay_target_s` = 0,8 с = S + 4) | `var/venv/bin/nlbot replay --entry-delay-s 3.0` |
 | Shadow на живой сети до SIGINT/SIGTERM/kill (3–5 суток), без сделок | `var/venv/bin/nlbot shadow` |
 | Shadow на N секунд | `var/venv/bin/nlbot shadow --seconds 900` |
 | Shadow + синтетический сигнал по свежему блоку раз в 30 с (замер задержки) | `var/venv/bin/nlbot shadow --synthetic <pool_id>:<блок Initialize>` |
@@ -39,14 +40,15 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 ### Replay
 
 - Отбор пулов: `replay.targets_csv` (`data/cluster/fastexit_trades.csv`), вход C, период 0,2 с. Это все 33
-  пула. Детектору передаются только окна блоков вокруг создания этих пулов. Пул и сигнал он находит сам.
+  пула. Вход — в блок S + ceil(`trading.entry_delay_target_s` / 0,2 с) = S + 4 (0,8 с), выход — X = S + 40 (8 с). Детектору передаются только окна блоков вокруг создания этих пулов. Пул и сигнал он находит сам.
 - Каждая сделка проходит на отдельном anvil-форке (до `fork.workers` параллельно, порты от `fork.base_port`). На
   форке используется публичный ключ anvil-dev, а не ключ из env. Каждый процесс anvil останавливается после
   своего пула.
 - Ожидание sim берётся из импортированного `scripts/cluster_sim.py` (`sim`). Для этого нужны parquet
   исследования по путям, которые зашиты в `scripts/cluster_sim.py` (scratchpad), и зависимости `[replay]`.
 - Результат пишется в журнал `var/journal_base_farm_1ca0abb8.sqlite` (режим replay перезаписывается) и в CSV:
-  `data/bot/replay_trades.csv`, `replay_hist_txs.csv`, `replay_detector.csv`, `replay_detector_pools.csv`.
+  `data/bot/replay_trades.csv`, `replay_hist_txs.csv`, `replay_detector.csv`, `replay_detector_pools.csv`; `--entry-delay-s 3.0` в
+  отдельный прогон не пишет: сравнение S + 15 лежит в `replay_trades_entry_s15.csv` (копия, сделана вручную).
 
 ### Shadow
 
@@ -68,8 +70,14 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
   Permit2.approve **случайным ключом в памяти**, который сразу выбрасывается. Ничего не отправляется.
   Гипотетический вход B — первый блок после момента «готово»; выход X = S + N / 0,2 с (N = `exit_after_signal_s`,
   отсчёт от блока сигнала S). Если B ≥ X, вход не делается (`risk_reason = entry_after_exit`). Кроме основного X
-  оцениваются варианты `shadow.exit_variants_s` (3…8 с, таблица `shadow_exits`). Когда голова проходит
-  max(X, X_v) + 2, считаются результат Quoter и sim, а также снятие ликвидности. Всё пишется в журнал (таблицы
+  оцениваются варианты `shadow.exit_variants_s` (3, 4, 5, 6, 7, 8, 9, 10, 12 с, таблица `shadow_exits`). Когда голова проходит
+  max(X, X_v, конец окна liq_win) + 2 (самый дальний вариант 12 с = S + 60, оценка в S + 62), считаются результат Quoter и sim,
+  а также снятие ликвидности. Ожидание дальнего варианта не блокирует новые сигналы, а «одна позиция» для основного
+  выхода освобождается по блоку X (`shadow_eval.EvalQueue`).
+- **Окно 6–10 с.** Для каждого сигнала пишется, снимал ли кто-либо ликвидность пула (ModifyLiquidity < 0) в блоках
+  B + 30 … B + 50 включительно (6–10 с после блока гипотетического входа B; границы — `shadow.liq_window_from_s` и
+  `liq_window_to_s`), с блоком и временем в мс после метки блока B. Колонки `liq_win_*` в `shadow` и в `--exits-csv`,
+  в отчёте — «снятие в окне после входа: N из M». Старый журнал дополняется колонками при открытии (NULL у старых строк). Всё пишется в журнал (таблицы
   `runs`, `shadow`, `heartbeat`, `signals`, `risk_events`).
 - **Остановка.** SIGINT/SIGTERM, `--seconds` или kill-файл (`nlbot kill`). Запущенные оценки дожидаются
   завершения, итоги запуска пишутся в `runs`, отчёт — в `var/shadow_report.md`. Если kill-файл уже есть, shadow
@@ -113,6 +121,32 @@ WantedBy=multi-user.target
 
 `systemctl enable --now nlbot-shadow`. После остановки через kill-файл `Restart=on-failure` процесс не
 перезапускает: shadow завершается с кодом 0. Перед новым запуском — `nlbot kill --clear`.
+
+#### Что смотреть в отчёте (`nlbot report --mode shadow`)
+
+- Строка запуска: длительность, обрывы WS и пропуски блоков (должны быть единицы и дозаполнены).
+- Сигналы и статусы: сколько `done`, сколько `entry_after_exit`, `error`.
+- Задержка по стадиям (recv→ready, block→ready): медианы и p90 для выбора блока входа.
+- «Гипотетический результат и ликвидность»: сумма и медиана Quoter и sim, в плюсе X из N; **снята раньше выхода** и
+  **снятие в окне 6–10 с**; стопы, которые сработали бы.
+- Варианты выхода 3…12 с: медиана и сумма по N, число снятий ликвидности до выхода. `--exits-csv` — те же данные по
+  сигналам в CSV.
+
+#### Критерии перехода к live (заданы владельцем)
+
+1. За время shadow **нет ни одного снятия ликвидности до нашего выхода** (строка «снята раньше выхода»: 0 из N).
+2. **Медиана гипотетического результата не ниже нуля** (Quoter и sim; медиана по оценённым сигналам с разрешённым входом).
+
+Критерии проверяются по отчёту. Выполнены они или нет — решает владелец. Число сигналов за 3–5 суток может быть
+малым (1–2 в сутки в последние дни): медиана по нескольким сделкам слабое свидетельство.
+
+#### Кто запускает live
+
+- Запускает live только владелец (флаг `--live`, фраза `I ACCEPT REAL LOSSES`, интерактивная консоль).
+- Ключ — только в переменной окружения `BOT_PRIVATE_KEY` на VPS: не в конфиге, не в репозитории, не в журнале.
+- Стоп-правила прежние (раздел «Риск»). Первое: **одно снятие ликвидности до выхода выключает бота** (halt, kill-файл
+  `var/KILL`; `tests/test_risk.py::test_liquidity_removed_halts_immediately`). Снять kill-файл можно только вручную:
+  `nlbot kill --clear`.
 
 ### Live
 

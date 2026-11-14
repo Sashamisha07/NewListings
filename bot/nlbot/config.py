@@ -136,6 +136,8 @@ class ShadowCfg:
     sim: bool
     sntp_server: str
     exit_variants_s: tuple[float, ...]
+    liq_window_from_s: float
+    liq_window_to_s: float
 
 
 @dataclass(frozen=True)

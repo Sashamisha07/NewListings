@@ -97,6 +97,14 @@ def liquidity_lines(done: Sequence[dict[str, Any]]) -> list[str]:
     for r in rem:
         out.append(f"  - строка {r['id']}, пул {str(r['pool_id'])[:10]}: блок {r['liq_removed_block']}, "
                    f"через {_ms(r['liq_removed_after_entry_ms'])} мс после блока входа")
+    win = [r for r in done if r["liq_win_removed"] is not None]
+    wrem = [r for r in win if r["liq_win_removed"]]
+    if win:
+        lo, hi = win[0]["liq_win_from_block"] - win[0]["entry_block"], win[0]["liq_win_to_block"] - win[0]["entry_block"]
+        out.append(f"- снятие в окне после входа (shadow.liq_window_*_s, по умолчанию 6–10 с): блоки B+{lo} … B+{hi} включительно: "
+                   f"**{len(wrem)} из {len(win)}** оценённых с окном")
+        out += [f"  - строка {r['id']}, пул {str(r['pool_id'])[:10]}: блок {r['liq_win_block']}, через {_ms(r['liq_win_after_entry_ms'])} мс "
+                f"после блока входа" for r in wrem]
     out += [f"- снята до нашего входа (блоки (S, B)): {before}", f"- активная L на конце X−1 меньше, чем на конце B−1: {ldrop}"]
     return out
 
@@ -158,7 +166,8 @@ def shadow_section(j: Journal) -> list[str]:
 EXIT_COLS = ["shadow_id", "source", "pool_id", "signal_block", "signal_utc", "risk_decision", "risk_reason", "proc_ms",
              "ready_after_block_ms", "entry_block", "entry_offset_blocks", "exit_after_signal_s", "exit_block", "hold_blocks",
              "exit_status", "n_window_swaps", "hyp_net_usd", "hyp_gross_usd", "gas_usd", "sim_status", "sim_usd", "liq_removed",
-             "liq_removed_block", "liq_removed_after_entry_ms", "liq_removed_before_entry"]
+             "liq_removed_block", "liq_removed_after_entry_ms", "liq_removed_before_entry", "liq_win_removed", "liq_win_block",
+             "liq_win_after_entry_ms"]
 
 
 def exit_rows(j: Journal, historical_feed_ms: float) -> list[dict[str, Any]]:
@@ -174,7 +183,9 @@ def exit_rows(j: Journal, historical_feed_ms: float) -> list[dict[str, Any]]:
                     "signal_utc": _utc(r["block_ts_ms"] / 1000), "risk_decision": r["risk_decision"], "risk_reason": r["risk_reason"],
                     "proc_ms": proc, "ready_after_block_ms": ready, "entry_block": r["entry_block"],
                     "entry_offset_blocks": r["entry_block"] - r["signal_block"], "hold_blocks": e["exit_block"] - r["entry_block"],
-                    "liq_removed_before_entry": r["liq_removed_before_entry"], **{k: v for k, v in e.items() if k != "id"}})
+                    "liq_removed_before_entry": r["liq_removed_before_entry"], "liq_win_removed": r["liq_win_removed"],
+                    "liq_win_block": r["liq_win_block"], "liq_win_after_entry_ms": r["liq_win_after_entry_ms"],
+                    **{k: v for k, v in e.items() if k != "id"}})
     return out
 
 

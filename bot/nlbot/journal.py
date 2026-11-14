@@ -65,6 +65,13 @@ SIGNAL_COLS = ["mode", "strategy", "pool_id", "token", "pool_init_block", "signa
                "detect_lag_s", "decision", "decision_reason"]
 
 
+# Колонки, добавленные после первой версии схемы: ALTER TABLE ADD COLUMN для существующих журналов (данные сохраняются,
+# у старых строк NULL = «не оценивалось»). Окно liq_win_*: снятие ликвидности в блоках [B + from, B + to] включительно.
+ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "shadow": {"liq_win_from_block": "INTEGER", "liq_win_to_block": "INTEGER", "liq_win_removed": "INTEGER",
+               "liq_win_block": "INTEGER", "liq_win_after_entry_ms": "REAL"},
+}
+
 SHADOW_TABLES = ("runs", "shadow", "shadow_exits", "heartbeat")
 
 
@@ -76,7 +83,16 @@ class Journal:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._migrate()
         self._cols = {t: [str(r[1]) for r in self.db.execute(f"PRAGMA table_info({t})")][1:] for t in SHADOW_TABLES}
+
+    def _migrate(self) -> None:
+        for table, cols in ADDED_COLUMNS.items():
+            have = {str(r[1]) for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for col, typ in cols.items():
+                if col not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        self.db.commit()
 
     def _insert(self, table: str, cols: list[str], row: dict[str, Any]) -> int:
         unknown = set(row) - set(cols)
