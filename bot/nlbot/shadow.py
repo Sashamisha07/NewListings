@@ -4,7 +4,8 @@
 что сделал бы бот), стадии готовности (readiness), блок гипотетического входа B (latency.entry_block) и выхода
 X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, entry_after_exit) и вариантов X_v
 (shadow.exit_variants_s). Когда голова доходит до max(X, X_v) + 2, оценка (hypo.Evaluator) идёт в отдельном
-потоке, результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
+потоке, результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»).
+Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
 Остановка: stop (SIGINT/SIGTERM из cli), --seconds или kill-файл (kill switch). Транзакции не отправляются.
 Исторический реплей (run_historical): тот же путь по логам прошедших блоков; метки «получено» — локальные,
 поэтому стадии от метки блока для него не считаются, а вход B берётся с принятой задержкой канала historical_feed_ms.
