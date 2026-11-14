@@ -1,0 +1,158 @@
+"""Загрузка конфига (TOML): одна сеть + одна ферма = один файл в bot/configs/."""
+
+from __future__ import annotations
+
+import math
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _lower(a: str) -> str:
+    return a.lower()
+
+
+@dataclass(frozen=True)
+class Network:
+    name: str
+    chain_id: int
+    rpc_url: str
+    rpc_user_agent: str
+    hypersync_url: str
+    hypersync_token: str
+    hypersync_min_interval_s: float
+    block_time_s: float
+    block_time_before_s: float
+    block_time_switch_block: int
+
+    def block_time_at(self, block: int) -> float:
+        return self.block_time_s if block >= self.block_time_switch_block else self.block_time_before_s
+
+    def seconds_to_blocks(self, seconds: float, at_block: int) -> int:
+        """Сколько блоков занимают seconds секунд (вверх, минимум 1) при времени блока на at_block."""
+        return max(1, math.ceil(round(seconds / self.block_time_at(at_block), 9)))
+
+
+@dataclass(frozen=True)
+class Contracts:
+    pool_manager: str
+    state_view: str
+    position_manager: str
+    universal_router: str
+    quoter: str
+    permit2: str
+    gas_price_oracle: str
+    native: str
+
+
+@dataclass(frozen=True)
+class Topics:
+    swap: str
+    initialize: str
+    modify_liquidity: str
+
+
+@dataclass(frozen=True)
+class Reference:
+    eth_usd_pool_id: str
+    eth_usd_decimals_shift: int
+
+
+@dataclass(frozen=True)
+class Trading:
+    key_env: str
+    entry_delay_target_s: float
+    buy_slippage_bps: int
+    sell_min_out_wei: int
+    exit_after_s: float
+    priority_fee_wei: int
+    max_fee_multiplier: int
+    buy_gas_limit: int
+    approve_gas_limit: int
+    sell_gas_limit: int
+    deadline_s: int
+
+
+@dataclass(frozen=True)
+class RiskCfg:
+    stake_usd: float
+    total_turnover_limit_usd: float
+    daily_loss_limit_usd: float
+    sim_check_min_trades: int
+    sim_shortfall_limit: float
+    kill_file: Path
+
+
+@dataclass(frozen=True)
+class ForkCfg:
+    anvil_bin: Path
+    base_port: int
+    workers: int
+    cache_dir: Path
+    log_dir: Path
+    dev_balance_wei: int
+
+
+@dataclass(frozen=True)
+class ReplayCfg:
+    research_scripts_dir: Path
+    targets_csv: Path
+    targets_period: str
+    targets_fallback_period: str
+    min_pools: int
+    max_pools: int
+    window_before_init_blocks: int
+    window_after_init_blocks: int
+    cache_dir: Path
+    out_dir: Path
+
+
+@dataclass(frozen=True)
+class Config:
+    path: Path
+    network: Network
+    contracts: Contracts
+    topics: Topics
+    reference: Reference
+    strategy: dict[str, Any]
+    trading: Trading
+    risk: RiskCfg
+    journal_path: Path
+    fork: ForkCfg
+    replay: ReplayCfg
+
+
+def _path(p: str) -> Path:
+    q = Path(p).expanduser()
+    return q if q.is_absolute() else REPO_ROOT / q
+
+
+def load_config(path: str | Path) -> Config:
+    p = Path(path)
+    raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    contracts = {k: _lower(v) for k, v in raw["contracts"].items()}
+    topics = {k: _lower(v) for k, v in raw["topics"].items()}
+    risk = dict(raw["risk"])
+    risk["kill_file"] = _path(risk["kill_file"])
+    fork = dict(raw["fork"])
+    for k in ("anvil_bin", "cache_dir", "log_dir"):
+        fork[k] = _path(fork[k])
+    rep = dict(raw["replay"])
+    for k in ("research_scripts_dir", "targets_csv", "cache_dir", "out_dir"):
+        rep[k] = _path(rep[k])
+    return Config(
+        path=p.resolve(),
+        network=Network(**raw["network"]),
+        contracts=Contracts(**contracts),
+        topics=Topics(**topics),
+        reference=Reference(**raw["reference"]),
+        strategy=dict(raw["strategy"]),
+        trading=Trading(**raw["trading"]),
+        risk=RiskCfg(**risk),
+        journal_path=_path(raw["journal"]["path"]),
+        fork=ForkCfg(**fork),
+        replay=ReplayCfg(**rep),
+    )

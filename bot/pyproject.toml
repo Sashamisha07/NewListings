@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nlbot"
+version = "0.1.0"
+description = "Бот для пулов фермы оператора на Uniswap v4 (Base): этап 1 — replay на anvil-форке"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "eth-abi>=5.0",
+    "eth-account>=0.13",
+    "eth-utils>=4.0",
+]
+
+[project.optional-dependencies]
+# replay импортирует sim исследования (scripts/cluster_sim.py) — ему нужны pandas/numpy/pyarrow
+replay = ["pandas>=2.0", "numpy>=1.26", "pyarrow>=14"]
+dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "types-requests"]
+
+[project.scripts]
+nlbot = "nlbot.cli:main"
+
+[tool.setuptools]
+packages = ["nlbot", "nlbot.strategy"]
+
+[tool.ruff]
+line-length = 145
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["nlbot", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["eth_abi.*", "eth_account.*", "eth_utils.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

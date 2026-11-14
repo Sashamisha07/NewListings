@@ -1,0 +1,131 @@
+# Бот этапа 1: сеть Base, ферма оператора 0x1ca0abb8. Все адреса и параметры — здесь, не в коде.
+# Пути относительны корня репозитория (каталог, где лежит bot/).
+
+[network]
+name = "base"
+chain_id = 8453
+rpc_url = "https://base-rpc.publicnode.com"   # публичный RPC с историческим состоянием (нужен User-Agent)
+rpc_user_agent = "Mozilla/5.0 (nlbot)"
+hypersync_url = "https://base.hypersync.xyz"
+hypersync_token = "proxy-injected"           # не секрет: реальный токен подставляет прокси
+hypersync_min_interval_s = 4.5               # лимит 15 запросов/мин
+block_time_s = 0.2                           # с блока block_time_switch_block
+block_time_before_s = 2.0                    # до него
+block_time_switch_block = 53556128
+
+[contracts]
+pool_manager = "0x498581ff718922c3f8e6a244956af099b2652b2b"
+state_view = "0xa3c0c9b65bad0b08107aa264b0f3db444b867a71"
+position_manager = "0x7c5f5a4bbd8fd63184577525326123b519429bdc"
+universal_router = "0x6ff5693b99212da76ad316178a184ab56d299b43"
+quoter = "0x0d5e0f971ed27fbff6c2837bf31316121532048d"
+permit2 = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+gas_price_oracle = "0x420000000000000000000000000000000000000f"
+native = "0x0000000000000000000000000000000000000000"
+
+[topics]
+swap = "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f"
+initialize = "0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438"
+modify_liquidity = "0xf208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec"
+
+[reference]
+# ETH/USDC v4 пул (currency0 = ETH 18 знаков, currency1 = USDC 6 знаков): курс ETH/USD из slot0 через StateView
+eth_usd_pool_id = "0xe070797535b13431808f8fc81fdbe7b41362960ed0b55bc2b6117c49c51b7eb9"
+eth_usd_decimals_shift = 12
+
+[strategy]
+name = "farm_1ca0abb8"
+operator = "0x1ca0abb8a5457f6cf1de99fc5f5a8b763d88e18e"
+# контракт выплат оператора: создатель пула получил ETH через него (вызов с селектором payout_selector,
+# аргументы (address[] получатели, uint256[] суммы))
+payout_contract = "0xf4ff6e743dc6c4acb91c98ffaa578ebb5cfc27db"
+payout_selector = "0xc76bd193"
+payout_scan_from_block = 51900000
+# шаблон пула: Initialize через PositionManager, fee/tickSpacing, без хука, mint в той же tx,
+# односторонний диапазон от тика init (допуск template_tick_tolerance) до края max_tick
+pool_fee = 100
+pool_tick_spacing = 1
+pool_hooks = "0x0000000000000000000000000000000000000000"
+max_tick = 887272
+template_tick_tolerance = 1
+quote_currencies = ["0x0000000000000000000000000000000000000000"]   # только нативный ETH
+# сигнал: покупка в пуле оператора адресом кластера (tx.from) через роутер фермы (tx.to); value = 0, ETH с баланса роутера.
+# Роутер фермы вызывает UniversalRouter 0xd6145b2d (docs/cluster_check2_part12.md), поэтому в логе v4 Swap.sender = он.
+farm_router = "0xe264430807f0b62688420ac17faad06b3ed40873"
+farm_swap_sender = "0xd6145b2d3f379919e8cdeda7b97e37c4b2ca9c40"
+cluster = [
+    # 4 адреса кластера (docs/cluster.md)
+    "0x3be898e54e76edc34b9d4eaf4775402432b4f29b",
+    "0xf8e5dd597ffdc9f82b10d816303a34b73d31f749",
+    "0x7c4541193a4928d14eb37e645adee082bce84ab9",
+    "0x8da79c8c7488a59f193954ca9b26675fe6614e56",
+    # расширение: data/cluster/cluster_extension.csv, строки с tx_to_main = farm_router (24 из 27)
+    "0x9fbd0eaa6d023d74a065554641ee0fd2bd230f4f",
+    "0xf9d139d486a062e40e9571fe34d44837d5a7db58",
+    "0x729279fc00ec750c819dfb6abc92151e0fff30c2",
+    "0x4998c81cc878920a5580376e8761dd7892be57b3",
+    "0x619f77517ce3c9b12c419860a99059a1a34fb086",
+    "0x82e8ab7363fb870e7269af88a8bd10ab5a8677cd",
+    "0x17983eb23c98d076d3c682ec531c8350c151b1b8",
+    "0xec1716d403f5e332848cd6579a5a3888fc732f78",
+    "0x898dd1139511b4ee749e30b4c93325eca27d5bdc",
+    "0x216bb161c63c1a179b54d13ac323e9942c835300",
+    "0xba3ac3468a8dafcaafd321922adbc86237024756",
+    "0xd27e43c1e2362d1d988c2f2dbe0e60094a15c4be",
+    "0xf392422365961dc583db9b740e467b87bac1ba22",
+    "0x5370a0db324e8abe9c28ff52437dafe3da43e956",
+    "0x3b6745892645f13aa0610dc122c79d3eb5de9786",
+    "0x48caea49c41d37671de2ce92d59ceee3e615b48b",
+    "0xe045631b1adb683657f80b3d2240bf9734d31491",
+    "0x0685186cb7fd822fe8d48945e24c876b620a2b18",
+    "0xab5bd6511a93b8be4e363874f77ccbe7ca6d2429",
+    "0x48045c559bb671fa7f288566ea330f4d08ef7f86",
+    "0x1bcc13aa3eb39ca5928c4e4cd1819c52705fe16e",
+    "0x2e4d7706e208ce9a59a239886ca91ee0586db6a5",
+    "0x8ff235e9a3af8262ec630f8ebace0ad3f5717350",
+    "0x60374b8e52ed2fa9b143553320f40f4d30061ce5",
+]
+
+[trading]
+key_env = "BOT_PRIVATE_KEY"            # приватный ключ live — только из этой переменной окружения
+entry_delay_target_s = 3.0        # цель: покупка не позже 3 с после блока сигнала
+buy_slippage_bps = 300            # amountOutMinimum = котировка Quoter * (1 - 3%)
+sell_min_out_wei = 0              # продажа подготовлена заранее и выходит по любой цене (защита — стопы risk)
+exit_after_s = 4.0                # продажа через 4 с после блока включения покупки (в блоках — по block_time_s)
+priority_fee_wei = 1100000        # медиана priority fee на Base (0,0011 gwei)
+max_fee_multiplier = 3            # maxFeePerGas = base fee * multiplier + priority
+buy_gas_limit = 1500000
+approve_gas_limit = 120000
+sell_gas_limit = 30000000         # пустой пул с tickSpacing 1 перебирает битмап тиков: 5M мало
+deadline_s = 120
+
+[risk]
+stake_usd = 10.0
+total_turnover_limit_usd = 200.0  # сумма ставок всех открытых сделок за тест (не капитал на руках): максимум 20 входов по $10
+daily_loss_limit_usd = 30.0       # реализованный результат за сутки UTC <= -30 -> вход закрыт до следующих суток
+sim_check_min_trades = 5
+sim_shortfall_limit = 0.30        # среднее (факт - сим) / ставка < -0.30 после >= 5 сделок -> стоп
+kill_file = "var/KILL"
+
+[journal]
+path = "var/journal_base_farm_1ca0abb8.sqlite"
+
+[fork]
+anvil_bin = "~/.foundry/bin/anvil"
+base_port = 8640
+workers = 4
+cache_dir = "var/fork-cache"
+log_dir = "var/logs"
+dev_balance_wei = 10000000000000000000
+
+[replay]
+research_scripts_dir = "scripts"                 # оттуда импортируется sim (scripts/cluster_sim.py)
+targets_csv = "data/cluster/fastexit_trades.csv"  # отбор пулов: вход C; детектору передаётся только окно блоков
+targets_period = "0.2s"
+targets_fallback_period = "2s"
+min_pools = 20
+max_pools = 33                                    # все 33 пула периода 0,2 с с входом C (без отбора)
+window_before_init_blocks = 1500                  # окно сканирования: [init - 1500, init + window_after_init_blocks)
+window_after_init_blocks = 3600
+cache_dir = "var/cache"
+out_dir = "data/bot"

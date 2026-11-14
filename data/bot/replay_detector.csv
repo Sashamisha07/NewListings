@@ -1,0 +1,9 @@
+metric,value
+windows,16
+window_blocks,110208
+funding_txs,637
+pools_seen,466
+pools_accepted,39
+signals,33
+reject: template: fee/tickSpacing/hooks,391
+reject: template: range is not one-sided from init tick,36

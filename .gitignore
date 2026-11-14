@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+# бот: venv, журнал, кэши, логи, данные форка
+var/
+bot/*.egg-info/
+bot/build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
