@@ -95,11 +95,11 @@ class HyperSync:
             time.sleep(15 + 10 * attempt)
         raise RuntimeError("hypersync failed")
 
-    def query(self, q: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-        """Запрос с пагинацией до to_block (исключительно) и кэшем по содержимому запроса."""
+    def query(self, q: dict[str, Any], cache: bool = True) -> dict[str, list[dict[str, Any]]]:
+        """Запрос с пагинацией до to_block (исключительно) и кэшем по содержимому запроса (cache=False — без кэша)."""
         key = hashlib.sha256(json.dumps(q, sort_keys=True).encode()).hexdigest()[:24]
         p: Path = self.cache / f"{key}.json"
-        if p.exists():
+        if cache and p.exists():
             cached: dict[str, list[dict[str, Any]]] = json.loads(p.read_text())
             return cached
         res: dict[str, list[dict[str, Any]]] = {"logs": [], "transactions": [], "blocks": []}
@@ -113,7 +113,8 @@ class HyperSync:
             if nb is None or nb >= qq["to_block"]:
                 break
             qq["from_block"] = nb
-        p.write_text(json.dumps(res))
+        if cache:
+            p.write_text(json.dumps(res))
         return res
 
 
@@ -125,10 +126,10 @@ class History:
         self.hs = hs or HyperSync(cfg)
         self.dec = LogDecoder(cfg)
 
-    def funding(self, contracts: list[str], from_block: int, to_block: int) -> list[FundingTx]:
+    def funding(self, contracts: list[str], from_block: int, to_block: int, cache: bool = True) -> list[FundingTx]:
         q = {"from_block": from_block, "to_block": to_block, "transactions": [{"to": contracts}],
              "field_selection": {"transaction": TX_FIELDS}}
-        txs = self.hs.query(q)["transactions"]
+        txs = self.hs.query(q, cache)["transactions"]
         out = []
         for t in txs:
             if _hex_int(t.get("status")) != 1:

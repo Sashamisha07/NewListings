@@ -127,6 +127,20 @@ class LogDecoder:
         return None
 
 
+def get_logs(rpc: RpcClient, flt: dict[str, Any], lo: int, hi: int, chunk: int) -> list[dict[str, Any]]:
+    """eth_getLogs по [lo, hi] кусками по chunk блоков (лимит диапазона у провайдеров)."""
+    out: list[dict[str, Any]] = []
+    for a in range(lo, hi + 1, chunk):
+        out += rpc.call("eth_getLogs", [{**flt, "fromBlock": hex(a), "toBlock": hex(min(hi, a + chunk - 1))}])
+    return out
+
+
+def normalize_log(lg: dict[str, Any]) -> dict[str, Any]:
+    """Лог JSON-RPC (hex-поля) -> поля blockNumber/transactionIndex/logIndex как int (формат LogDecoder)."""
+    return {**lg, "blockNumber": int(lg["blockNumber"], 16), "transactionIndex": int(lg["transactionIndex"], 16),
+            "logIndex": int(lg["logIndex"], 16)}
+
+
 def funding_from_tx(tx: dict[str, Any]) -> FundingTx:
     """Транзакция (формат JSON-RPC) -> FundingTx (log_index = -1: раньше логов этой же tx)."""
     ref = TxRef(str(tx["hash"]).lower(), str(tx["from"]).lower(), str(tx.get("to") or "").lower())
@@ -156,11 +170,11 @@ class ChainState:
         sp, _ = self.slot0(self.ref.eth_usd_pool_id, block)
         return float((sp / 2**96) ** 2 * 10**self.ref.eth_usd_decimals_shift)
 
-    def quote_exact_in(self, key: PoolKey, zero_for_one: bool, amount: int) -> int | None:
+    def quote_exact_in(self, key: PoolKey, zero_for_one: bool, amount: int, block: str = "latest") -> int | None:
         t = f"({self.KEY_T},bool,uint128,bytes)"
         data = selector(f"quoteExactInputSingle({t})") + encode([t], [(key.as_tuple(), zero_for_one, amount, b"")])
         try:
-            r = eth_call(self.rpc, self.c.quoter, data)
+            r = eth_call(self.rpc, self.c.quoter, data, block)
         except RpcError:
             return None
         return int(decode(["uint256", "uint256"], r)[0])
@@ -168,6 +182,9 @@ class ChainState:
     def erc20_balance(self, token: str, who: str) -> int:
         r = eth_call(self.rpc, token, selector("balanceOf(address)") + encode(["address"], [who]))
         return int(decode(["uint256"], r)[0])
+
+    def decimals(self, token: str) -> int:
+        return int(decode(["uint8"], eth_call(self.rpc, token, selector("decimals()")))[0])
 
     def eth_balance(self, who: str, block: str = "latest") -> int:
         return int(str(self.rpc.call("eth_getBalance", [who, block])), 16)

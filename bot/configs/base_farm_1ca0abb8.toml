@@ -129,3 +129,30 @@ window_before_init_blocks = 1500                  # окно сканирова�
 window_after_init_blocks = 3600
 cache_dir = "var/cache"
 out_dir = "data/bot"
+
+[shadow]
+# Канал данных (docs/base_data_channels.md): WebSocket PublicNode, eth_subscribe newHeads + logs; HTTP — запасной канал,
+# дозаполнение пропусков и все eth_call. Платный провайдер: заменить оба URL (ключ в URL провайдера, файл не коммитить).
+ws_url = "wss://base-rpc.publicnode.com"
+http_url = "https://base-rpc.publicnode.com"
+connect_timeout_s = 10.0
+reconnect_min_s = 1.0             # пауза перед переподключением WS: от min, удваивается до max
+reconnect_max_s = 30.0
+head_stale_s = 5.0                # нет newHeads дольше -> WS считается мёртвым, переподключение
+http_poll_s = 0.2                 # опрос eth_blockNumber в запасном HTTP-режиме
+getlogs_chunk_blocks = 500        # дозаполнение пропуска eth_getLogs кусками
+max_gap_blocks = 20000            # пропуск длиннее — дозаполняется только хвост этой длины (в журнал пишется событие gap)
+funding_refresh_s = 600.0         # реестр выплат оператора: дочитывать из HyperSync раз в столько секунд
+funding_ondemand_min_s = 20.0     # и по Initialize от неизвестного создателя, но не чаще
+pending_init_max_blocks = 50      # Initialize без ModifyLiquidity забывается через столько блоков (память)
+heartbeat_s = 60.0                # строка heartbeat в журнал: блоки, задержка канала, переподключения, RSS
+log_file = "var/logs/shadow.log"
+log_max_bytes = 20000000          # ротация лога
+log_backups = 10
+report_path = "var/shadow_report.md"
+estimate_gas = true               # eth_estimateGas покупки от эфемерного адреса (баланс подставляется state override)
+signer_balance_wei = 1000000000000000000
+send_overhead_ms = 0.0            # добавка ко времени «готово к отправке» при выборе блока гипотетического входа
+historical_feed_ms = 300.0        # исторический реплей: принятая задержка блок -> получение (живой замер — по журналу)
+sim = true                        # ожидание sim (scripts/cluster_sim.py, нужны зависимости [replay])
+sntp_server = "pool.ntp.org"      # одна SNTP-сверка часов при старте ("" — не проверять)

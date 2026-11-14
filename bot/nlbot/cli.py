@@ -5,16 +5,21 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
+import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .chain import LiveAuthorization, RpcClient
 from .config import REPO_ROOT, Config, load_config
-from .journal import Journal, report
+from .journal import Journal
+from .report import report
 from .risk import clear_kill, write_kill
 
 DEFAULT_CONFIG = REPO_ROOT / "bot" / "configs" / "base_farm_1ca0abb8.toml"
 LIVE_PHRASE = "I ACCEPT REAL LOSSES"
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def cmd_replay(cfg: Config, a: argparse.Namespace) -> int:
@@ -30,11 +35,30 @@ def cmd_replay(cfg: Config, a: argparse.Namespace) -> int:
 
 
 def cmd_shadow(cfg: Config, a: argparse.Namespace) -> int:
-    from .runner import Runner
+    """Shadow: живая сеть или исторический диапазон; SIGINT/SIGTERM — мягкая остановка с записью итогов запуска."""
+    from .shadow import Shadow
 
-    rpc = RpcClient(cfg.network.rpc_url, cfg.network.rpc_user_agent)
+    sh = cfg.shadow
+    sh.log_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = RotatingFileHandler(sh.log_file, maxBytes=sh.log_max_bytes, backupCount=sh.log_backups, encoding="utf-8")
+    fh.setFormatter(logging.Formatter(LOG_FORMAT))
+    logging.getLogger().addHandler(fh)
+    stop = threading.Event()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda *_: stop.set())
     j = Journal(cfg.journal_path)
-    Runner(cfg, "shadow", rpc, j).run(max_seconds=a.seconds)
+    sd = Shadow(cfg, j, stop)
+    if a.from_block is not None:
+        sd.run_historical(a.from_block, a.to_block if a.to_block is not None else a.from_block)
+    else:
+        synth = None
+        if a.synthetic:
+            pid, blk = a.synthetic.split(":")
+            synth = sd.load_pool(pid, int(blk))
+        sd.run_live(a.seconds, synth, a.synthetic_every_s)
+    out = sh.report_path
+    out.write_text(report(j, "shadow"), encoding="utf-8")
+    print("отчёт:", out)
     j.close()
     return 0
 
@@ -69,7 +93,7 @@ def cmd_live(cfg: Config, a: argparse.Namespace) -> int:
     rpc = RpcClient(cfg.network.rpc_url, cfg.network.rpc_user_agent, live=auth)
     j = Journal(cfg.journal_path)
     ex = Executor(cfg, wallet, LiveBackend(rpc, auth), ChainState(rpc, cfg))
-    Runner(cfg, "live", rpc, j, ex).run(max_seconds=a.seconds)
+    Runner(cfg, rpc, j, ex).run(max_seconds=a.seconds)
     j.close()
     return 0
 
@@ -79,7 +103,10 @@ def cmd_report(cfg: Config, a: argparse.Namespace) -> int:
         print(f"журнал {cfg.journal_path} не найден", file=sys.stderr)
         return 1
     j = Journal(cfg.journal_path)
-    print(report(j, a.mode))
+    out = Path(a.out) if a.out else (cfg.shadow.report_path if a.mode == "shadow" else REPO_ROOT / "var" / f"report_{a.mode or 'all'}.md")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report(j, a.mode), encoding="utf-8")
+    print(f"отчёт: {out}")
     j.close()
     return 0
 
@@ -101,18 +128,24 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("replay", help="исторические пулы на anvil-форке")
     r.add_argument("--limit", type=int, default=None, help="только первые N пулов (отладка)")
-    s = sub.add_parser("shadow", help="реальная подписка на блоки, без сделок")
-    s.add_argument("--seconds", type=float, default=None)
+    s = sub.add_parser("shadow", help="живая сеть без сделок: сигналы, задержка, гипотетический результат")
+    s.add_argument("--seconds", type=float, default=None, help="остановиться через столько секунд (по умолчанию — до SIGINT/SIGTERM/kill)")
+    s.add_argument("--from-block", type=int, default=None, help="исторический реплей живого режима: первый блок")
+    s.add_argument("--to-block", type=int, default=None, help="исторический реплей: последний блок")
+    s.add_argument("--synthetic", default=None, metavar="POOL_ID:INIT_BLOCK",
+                   help="синтетический сигнал по свежему заголовку для этого пула (замер задержки, помечается synthetic)")
+    s.add_argument("--synthetic-every-s", type=float, default=30.0)
     lv = sub.add_parser("live", help="РЕАЛЬНЫЕ сделки (флаг --live + фраза + ключ в env)")
     lv.add_argument("--live", action="store_true")
     lv.add_argument("--seconds", type=float, default=None)
     rp = sub.add_parser("report", help="отчёт по журналу")
     rp.add_argument("--mode", default=None)
+    rp.add_argument("--out", default=None, help="файл markdown (по умолчанию shadow.report_path или var/report_<режим>.md)")
     k = sub.add_parser("kill", help="немедленно остановить вход (kill-файл)")
     k.add_argument("--clear", action="store_true", help="снять kill-файл")
     k.add_argument("--reason", default=None)
     a = p.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format=LOG_FORMAT)
     cfg = load_config(a.config)
     handlers = {"replay": cmd_replay, "shadow": cmd_shadow, "live": cmd_live, "report": cmd_report, "kill": cmd_kill}
     return handlers[a.cmd](cfg, a)

@@ -21,9 +21,13 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 |---|---|
 | Replay: исторические пулы на anvil-форке, журнал и CSV в `data/bot/` | `var/venv/bin/nlbot replay` |
 | Replay первых N пулов (отладка) | `var/venv/bin/nlbot replay --limit 3` |
-| Shadow: подписка на новые блоки через RPC, сигналы в журнал, без сделок | `var/venv/bin/nlbot shadow --seconds 600` |
+| Shadow на живой сети до SIGINT/SIGTERM/kill (3–5 суток), без сделок | `var/venv/bin/nlbot shadow` |
+| Shadow на N секунд | `var/venv/bin/nlbot shadow --seconds 900` |
+| Shadow + синтетический сигнал по свежему блоку раз в 30 с (замер задержки) | `var/venv/bin/nlbot shadow --synthetic <pool_id>:<блок Initialize>` |
+| Исторический реплей живого режима по диапазону блоков | `var/venv/bin/nlbot shadow --from-block A --to-block B` |
+| Отчёт shadow (markdown в `var/shadow_report.md`) | `var/venv/bin/nlbot report --mode shadow` |
 | Live: реальные сделки, см. ниже | `BOT_PRIVATE_KEY=… var/venv/bin/nlbot live --live` |
-| Отчёт по журналу | `var/venv/bin/nlbot report --mode replay` |
+| Отчёт по журналу (markdown в `var/report_replay.md`, путь — `--out`) | `var/venv/bin/nlbot report --mode replay` |
 | Kill switch: немедленно закрыть вход | `var/venv/bin/nlbot kill --reason "…"` |
 | Снять kill switch | `var/venv/bin/nlbot kill --clear` |
 | Проверки | `cd bot && ../var/venv/bin/ruff check . && ../var/venv/bin/mypy && ../var/venv/bin/pytest -q` |
@@ -44,10 +48,67 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 
 ### Shadow
 
-Shadow опрашивает `eth_blockNumber`, затем `eth_getLogs` (Initialize и ModifyLiquidity всех пулов, Swap с
-отправителем фермы) и полные блоки (транзакции в контракт выплат). Реестр выплат при старте загружается из
-HyperSync. Сигналы и решение risk пишутся в журнал. Сделок нет. На этапе 1 это каркас, основная работа над ним —
-этап 2.
+Только чтение: ни одной транзакции. Отчёт этапа 2 — `docs/bot_stage2_shadow.md`, параметры — секция `[shadow]`
+конфига.
+
+- **Канал.** WebSocket `shadow.ws_url` (PublicNode): `eth_subscribe` newHeads и два фильтра logs PoolManager —
+  Initialize/ModifyLiquidity всех пулов и Swap с `Swap.sender` = UniversalRouter фермы. HTTP `shadow.http_url` нужен
+  для eth_call, `eth_getTransactionByHash` (tx.from сигнала), дозаполнения пропусков и запасного опроса. Платный
+  провайдер подключается заменой обоих URL.
+- **Устойчивость.** Нет сообщений `head_stale_s` секунд или сокет закрыт — переподключение с паузой от
+  `reconnect_min_s` до `reconnect_max_s`. На время паузы включается HTTP-опрос. Пропущенные блоки дозаполняются
+  `eth_getLogs` с курсора, дубликаты отбрасываются. Initialize без ликвидности забывается через
+  `pending_init_max_blocks`, кэши ограничены. Лог `var/logs/shadow.log` ротируется (`log_max_bytes` × `log_backups`).
+- **Выплаты оператора.** Реестр загружается из HyperSync при старте и дочитывается каждые `funding_refresh_s`. Если
+  пул подходит под шаблон, а создатель неизвестен, реестр дочитывается сразу.
+- **На сигнал.** Решение risk (без принуждения: «вошёл бы / пропустил бы»). Затем стадии готовности: Quoter →
+  calldata → `eth_estimateGas` от эфемерного адреса с балансом через state override → подпись buy, approve и
+  Permit2.approve **случайным ключом в памяти**, который сразу выбрасывается. Ничего не отправляется.
+  Гипотетический вход B — первый блок после момента «готово»; выход X = B + 20 блоков (4 с). Когда голова
+  проходит X + 2, считаются результат Quoter и sim, а также снятие ликвидности. Всё пишется в журнал (таблицы
+  `runs`, `shadow`, `heartbeat`, `signals`, `risk_events`).
+- **Остановка.** SIGINT/SIGTERM, `--seconds` или kill-файл (`nlbot kill`). Запущенные оценки дожидаются
+  завершения, итоги запуска пишутся в `runs`, отчёт — в `var/shadow_report.md`. Если kill-файл уже есть, shadow
+  не стартует.
+
+#### Запуск на 3–5 суток (сервер владельца)
+
+Требования: Linux, Python 3.11+, 1 vCPU, 1 ГБ RAM (RSS процесса около 150 МБ), 1 ГБ диска под `var/`, исходящий
+HTTPS/WSS к `base-rpc.publicnode.com` и `base.hypersync.xyz`, часы синхронизированы по NTP (chrony или
+systemd-timesyncd). Для sim нужны `pip install -e "bot[replay]"` и файлы `data/step1/eth_usd_hourly.csv`,
+`data/cluster/eth_usd_hourly_forward.csv`, `data/step3/gas_sample.csv` из репозитория. Без них shadow работает,
+только sim_status = unavailable.
+
+```bash
+python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
+chronyc tracking            # или timedatectl: смещение часов должно быть единицы мс
+# вариант 1: tmux
+tmux new -d -s nlbot 'var/venv/bin/nlbot shadow'
+# вариант 2: nohup
+nohup var/venv/bin/nlbot shadow > var/logs/shadow.stdout 2>&1 &
+# остановка: tmux send-keys -t nlbot C-c | kill -TERM <pid> | var/venv/bin/nlbot kill --reason stop
+var/venv/bin/nlbot report --mode shadow   # в любой момент, в том числе во время работы
+```
+
+Вариант 3 — systemd (`/etc/systemd/system/nlbot-shadow.service`, пути подставить):
+
+```ini
+[Unit]
+Description=nlbot shadow (read-only)
+After=network-online.target
+[Service]
+WorkingDirectory=/opt/newlistings
+ExecStart=/opt/newlistings/var/venv/bin/nlbot shadow
+KillSignal=SIGTERM
+TimeoutStopSec=180
+Restart=on-failure
+RestartSec=30
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl enable --now nlbot-shadow`. После остановки через kill-файл `Restart=on-failure` процесс не
+перезапускает: shadow завершается с кодом 0. Перед новым запуском — `nlbot kill --clear`.
 
 ### Live
 

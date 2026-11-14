@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from nlbot.journal import Journal, report
+from nlbot.journal import Journal
+from nlbot.report import report
 
 
 def test_journal_roundtrip_and_report(tmp_path: Path) -> None:
@@ -20,7 +21,7 @@ def test_journal_roundtrip_and_report(tmp_path: Path) -> None:
     t = j.rows("trades", "replay")[0]
     assert t["stake_wei"] == str(10**30) and t["stop_reason"] == "x"
     txt = report(j, "replay")
-    assert "сигналов 1, сделок 1, событий риска 1" in txt and "+1.50" in txt and "+1.40" in txt
+    assert "Сигналов 1, сделок 1, событий риска 1" in txt and "+1.50" in txt and "+1.40" in txt
     j.clear_mode("replay")
     assert j.rows("trades") == [] and j.rows("signals") == []
     with pytest.raises(KeyError):

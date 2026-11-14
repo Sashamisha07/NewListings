@@ -1,0 +1,137 @@
+"""Гипотетический результат сигнала shadow по реальным следующим блокам (после того как блок выхода вышел).
+
+Блоки: S — сигнал, B — гипотетическая покупка (первая в блоке B, latency.entry_block), X = B + hold — продажа
+первой в блоке X (hold = exit_after_s / время блока = 20 блоков). Состояние «перед покупкой» — конец B − 1,
+«перед продажей» — конец X − 1.
+
+Два способа, оба — eth_call/логи реальной сети, без транзакций:
+1. Quoter (консервативно, БЕЗ нашего влияния): токены = quoteExactInputSingle(ставка) на конце B − 1; выручка =
+   quoteExactInputSingle(токены, обратно) на конце X − 1. Реальное состояние X − 1 не содержит нашей покупки: цена
+   там ниже, чем была бы с ней, и продажа идёт по участку кривой ниже нашего входа. Поэтому результат занижен
+   примерно на влияние нашей покупки на цену (на тонком пуле — заметно).
+2. sim (С нашим влиянием): cluster_sim.sim по реальным логам пула от Initialize до X — тик-карта из
+   ModifyLiquidity, наша покупка в конце B − 1, каждый реальный своп окна переисполняется exact-in с тем же
+   входом на изменённом пуле, наша продажа в конце X − 1. Газ — медианы исследования × base fee блока.
+Газ к Quoter-результату: eth_estimateGas покупки × 2 (продажа принята равной покупке) × (base fee B + priority);
+approve/Permit2 и L1-комиссия не учитываются (на этапе 1 вместе ≈ $0,001).
+Снятие ликвидности: ModifyLiquidity пула с отрицательной дельтой в блоках [B, X) — после нашей покупки и до
+продажи; отдельно — в (S, B), то есть до входа. Плюс активная L (StateView) на конце B − 1 и X − 1.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from .chain import ChainState, LogDecoder, RpcClient, get_logs, normalize_log
+from .config import Config
+from .latency import block_ts_ms
+from .model import LiquidityModified, OperatorPool, PoolInitialized, Swapped, TxRef
+from .simref import SimReference
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Window:
+    pool: OperatorPool
+    signal_block: int
+    signal_tx_index: int
+    signal_ts_ms: float
+    entry_block: int
+    exit_block: int
+    stake_wei: int
+    est_gas: int | None
+
+
+def liquidity_removals(mods: list[LiquidityModified], lo: int, hi: int) -> list[LiquidityModified]:
+    """ModifyLiquidity с отрицательной дельтой в блоках [lo, hi)."""
+    return [m for m in mods if lo <= m.pos.block < hi and m.liquidity_delta < 0]
+
+
+def sim_pool_dict(pool: OperatorPool, init_ts: int, decimals: int) -> dict[str, Any]:
+    """Описание пула в формате cluster_sim (Ctx): котировка — нативный ETH (18 знаков), пул без хука."""
+    k = pool.init.key
+    tok_is_1 = pool.token == k.currency1
+    return {"pool_id": pool.pool_id, "group": "no_hook", "quote": "ETH", "currency0": k.currency0, "currency1": k.currency1,
+            "decimals0": 18 if tok_is_1 else decimals, "decimals1": decimals if tok_is_1 else 18, "fee": k.fee,
+            "tick_spacing": k.tick_spacing, "hooks": k.hooks, "timestamp": init_ts, "sqrtPriceX96": pool.init.sqrt_price_x96,
+            "tick": pool.init.tick, "block": pool.init.pos.block}
+
+
+class Evaluator:
+    def __init__(self, cfg: Config, rpc: RpcClient, state: ChainState, sim: SimReference | None) -> None:
+        self.cfg, self.rpc, self.state, self.sim = cfg, rpc, state, sim
+        self.dec = LogDecoder(cfg)
+
+    def _pool_logs(self, w: Window) -> tuple[list[Swapped], list[LiquidityModified], dict[int, int]]:
+        flt = {"address": self.cfg.contracts.pool_manager, "topics": [None, w.pool.pool_id]}
+        raw = get_logs(self.rpc, flt, w.pool.init.pos.block, w.exit_block, self.cfg.shadow.getlogs_chunk_blocks)
+        swaps: list[Swapped] = []
+        mods: list[LiquidityModified] = []
+        ts: dict[int, int] = {}
+        for lg in raw:
+            n = normalize_log(lg)
+            if "blockTimestamp" in lg:
+                ts[n["blockNumber"]] = int(lg["blockTimestamp"], 16)
+            ev = self.dec.decode(n, TxRef(str(lg["transactionHash"]).lower(), "", ""))
+            if isinstance(ev, Swapped):
+                swaps.append(ev)
+            elif isinstance(ev, LiquidityModified):
+                mods.append(ev)
+        return swaps, mods, ts
+
+    def evaluate(self, w: Window) -> dict[str, Any]:
+        key, pid = w.pool.init.key, w.pool.pool_id
+        zfo = w.pool.quote == key.currency0
+        hb, hx = self._header(w.entry_block), self._header(w.exit_block)
+        swaps, mods, ts = self._pool_logs(w)
+        rem = liquidity_removals(mods, w.entry_block, w.exit_block)
+        before = liquidity_removals(mods, w.signal_block + 1, w.entry_block)
+        pre_b, pre_x = hex(w.entry_block - 1), hex(w.exit_block - 1)
+        eth_usd = self.state.eth_usd(pre_b)
+        tokens = self.state.quote_exact_in(key, zfo, w.stake_wei, pre_b)
+        proceeds = self.state.quote_exact_in(key, not zfo, tokens, pre_x) if tokens else None
+        gas_wei = 2 * w.est_gas * (hb["base_fee"] + self.cfg.trading.priority_fee_wei) if w.est_gas else None
+        gross = (proceeds - w.stake_wei) / 1e18 * eth_usd if proceeds is not None else None
+        out: dict[str, Any] = {
+            "eth_usd": eth_usd, "quote_tokens": str(tokens) if tokens is not None else None,
+            "sell_proceeds_wei": str(proceeds) if proceeds is not None else None, "hyp_gross_usd": gross,
+            "gas_usd": gas_wei / 1e18 * eth_usd if gas_wei is not None else None,
+            "hyp_net_usd": gross - gas_wei / 1e18 * eth_usd if gross is not None and gas_wei is not None else None,
+            "l_entry": str(self.state.liquidity(pid, pre_b)), "l_exit": str(self.state.liquidity(pid, pre_x)),
+            "liq_removed": int(bool(rem)), "liq_removed_before_entry": int(bool(before)),
+            "liq_removed_block": rem[0].pos.block if rem else None,
+            "liq_removed_after_entry_ms": (self._header(rem[0].pos.block)["ts_ms"] - hb["ts_ms"]) if rem else None,
+            "n_window_swaps": sum(1 for s in swaps if w.entry_block <= s.pos.block < w.exit_block),
+            "entry_ts": hb["timestamp"], "exit_ts": hx["timestamp"],
+        }
+        out.update(self._sim(w, swaps, mods, ts, {w.entry_block: hb["base_fee"], w.exit_block: hx["base_fee"]}, eth_usd))
+        return out
+
+    def _header(self, block: int) -> dict[str, Any]:
+        h = self.rpc.call("eth_getBlockByNumber", [hex(block), False])
+        return {"timestamp": int(h["timestamp"], 16), "ts_ms": block_ts_ms(h)[0], "base_fee": int(h.get("baseFeePerGas") or "0x0", 16)}
+
+    def _sim(self, w: Window, swaps: list[Swapped], mods: list[LiquidityModified], ts: dict[int, int], base_fees: dict[int, int],
+             eth_usd: float) -> dict[str, Any]:
+        if self.sim is None:
+            return {"sim_status": "disabled"}
+        init: PoolInitialized = w.pool.init
+        init_ts = ts.get(init.pos.block) or self._header(init.pos.block)["timestamp"]
+        sig_ts = int(w.signal_ts_ms // 1000)
+        s_ = [(s.pos.block, s.pos.log_index, ts.get(s.pos.block, 0), s.sender, s.amount0, s.amount1, s.sqrt_price_x96, s.liquidity,
+               s.tick, s.fee, "", False, s.tx.hash, s.pos.tx_index) for s in swaps]
+        m_ = [(m.pos.block, m.pos.log_index, ts.get(m.pos.block, 0), m.sender, m.tick_lower, m.tick_upper, m.liquidity_delta)
+              for m in mods]
+        d = {"pool": sim_pool_dict(w.pool, init_ts, self.state.decimals(w.pool.token)), "ev": (s_, m_, []), "data_end": w.exit_block,
+             "trig_block": w.signal_block, "trig_ts": sig_ts, "trig_txi": w.signal_tx_index}
+        bt = self.cfg.network.block_time_at(w.signal_block)
+        delay = round((w.entry_block - 1 - w.signal_block) * bt, 6)
+        r = self.sim.expect_live(d, base_fees, {sig_ts // 3600 * 3600: eth_usd}, delay, self.cfg.trading.exit_after_s,
+                                 self.cfg.risk.stake_usd)
+        if r.get("status") == "entered" and int(round(float(r["entry_block"]))) != w.entry_block - 1:
+            raise AssertionError(f"sim entry block {r['entry_block']} != {w.entry_block - 1}")
+        return {"sim_status": str(r.get("status")), "sim_usd": r.get("result_usd"),
+                "sim_liq_removed": int(bool(r.get("liq_removed_before_exit"))) if "liq_removed_before_exit" in r else None}

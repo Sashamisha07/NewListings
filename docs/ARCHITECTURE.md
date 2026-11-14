@@ -1,8 +1,9 @@
 # Архитектура бота (bot/, пакет `nlbot`)
 
 Бот следует за фермой оператора 0x1ca0abb8 в пулах Uniswap v4 на Base: находит пул оператора, ждёт покупки
-кластера фермы, покупает на $10 и продаёт всё через 4 с. Этап 1 — replay на anvil-форке; shadow — каркас;
-live есть в коде, но не запускался.
+кластера фермы, покупает на $10 и продаёт всё через 4 с. Этап 1 — replay на anvil-форке; этап 2 — shadow на
+живой сети (только чтение: задержка до «готово к отправке» и гипотетический результат); live есть в коде, но не
+запускался.
 
 ## Модули
 
@@ -10,28 +11,36 @@ live есть в коде, но не запускался.
 |---|---|
 | `config.py` | Загрузка TOML. Одна сеть и одна ферма — один файл `bot/configs/*.toml`. Там все адреса, топики, параметры, пути. |
 | `model.py` | Нормализованные события сети (`PoolInitialized`, `LiquidityModified`, `Swapped`, `FundingTx`) и решения (`OperatorPool`, `Signal`). |
-| `chain.py` | JSON-RPC клиент с ретраями и User-Agent. Запрет отправки транзакций не на 127.0.0.1 без `LiveAuthorization`. Декодер логов v4. Чтение StateView, Quoter, баланса, GasPriceOracle, курса ETH/USD из референсного пула. |
+| `chain.py` | JSON-RPC клиент с ретраями и User-Agent. Запрет отправки транзакций не на 127.0.0.1 без `LiveAuthorization`. Декодер логов v4, `eth_getLogs` кусками. Чтение StateView, Quoter (на любом блоке), баланса, decimals, GasPriceOracle, курса ETH/USD из референсного пула. |
 | `history.py` | HyperSync (JSON API, троттлинг, кэш в `var/cache`): выплаты оператора, события окна блоков, транзакции пула для переигрывания. Используется в replay и для начального реестра выплат в shadow/live. |
 | `detector.py` | Поток событий в хронологии → пулы оператора → сигналы. Не зависит от фермы: правила берёт у стратегии. |
 | `strategy/base.py` | Интерфейс `Strategy`: финансирование создателей, классификация пула, сигнал, удержание. |
 | `strategy/farm_1ca0abb8.py` | Правила этой фермы. Пул: создатель получил ETH через 0xf4ff…27db (селектор 0xc76bd193, `(address[],uint256[])`), плюс шаблон: PositionManager, 0,01 % / tickSpacing 1, без хука, mint в той же tx, односторонний диапазон от тика init до края. Сигнал: покупка, tx.from в кластере (28 адресов), tx.to = роутер фермы 0xe264…, Swap.sender = UniversalRouter 0xd614…, который вызывает роутер. |
 | `calldata.py` | UniversalRouter `execute(V4_SWAP)` с действиями SWAP_EXACT_IN_SINGLE, SETTLE_ALL, TAKE_ALL; `ERC20.approve`; `Permit2.approve`. |
-| `executor.py` | Подпись (eth-account), nonce, сборка покупки и заранее подготовленной продажи. Ключ — только из env (`trading.key_env`). Бэкенды: `ForkBackend` (только локальный узел) и `LiveBackend` (только с `LiveAuthorization`). |
+| `executor.py` | Подпись (eth-account), nonce, сборка покупки и заранее подготовленной продажи. Ключ — только из env (`trading.key_env`) или эфемерный случайный (`Wallet.ephemeral`, shadow). Бэкенды: `ForkBackend` (только локальный узел), `LiveBackend` (только с `LiveAuthorization`), `DryBackend` (shadow: отправка запрещена). |
 | `anvil.py` | Процесс anvil (порт, кэш форка `var/fork-cache`, логи `var/logs`, `--no-mining --order fifo --auto-impersonate`). Чит-методы. Публичный ключ anvil-dev — только для форка. |
 | `forkrun.py` | Одна сделка на форке: покупка, переигрывание исторических tx пула по блокам, продажа. |
-| `simref.py` | Ожидание по `sim` из `scripts/cluster_sim.py`. Модуль импортируется, путь берётся из `replay.research_scripts_dir`. |
+| `simref.py` | Ожидание по `sim` из `scripts/cluster_sim.py`. Модуль импортируется, путь берётся из `replay.research_scripts_dir`. Replay — события из parquet исследования, shadow (`expect_live`) — из логов сети. |
 | `replay.py` | Режим replay: отбор пулов, детектор по окнам, план блоков, параллельные форки, sim, risk по хронологии, журнал и CSV. |
 | `risk.py` | Лимиты, стопы, kill switch. Чистая логика без сети. |
-| `journal.py` | SQLite: сигналы, сделки, события риска; отчёт. |
-| `runner.py` | Реальное время: опрос новых блоков через RPC (`eth_getLogs` и полные блоки для выплат), детектор, risk, журнал. В shadow сделок нет, в live — сделки. |
-| `cli.py` | `nlbot replay | shadow | live | report | kill`. |
+| `journal.py` | SQLite: сигналы, сделки, события риска; для shadow — `runs`, `shadow` (моменты стадий и гипотетический результат), `heartbeat`. |
+| `report.py` | Отчёт по журналу в markdown: сделки replay/live; shadow — задержка по стадиям (медиана/p90/max), результат Quoter и sim, снятие ликвидности, стопы. |
+| `wsrpc.py` | WebSocket JSON-RPC: `eth_subscribe`, поток чтения, момент получения каждого сообщения. |
+| `feed.py` | Поток shadow: WS newHeads + logs, переподключение, запасной HTTP-опрос, дозаполнение пропусков, дедупликация; исторический поток по диапазону блоков. |
+| `latency.py` | Стадии задержки по моментам, перцентили, блок гипотетического входа. Чистая логика. |
+| `clock.py` | SNTP-сверка часов и выборка «получено − timestampMs» по заголовкам. |
+| `readiness.py` | «Готово к отправке»: Quoter, calldata, `eth_estimateGas` (state override баланса), подпись эфемерным ключом. Без отправки. |
+| `hypo.py` | Гипотетический результат по реальным блокам после выхода: Quoter без нашего влияния, sim с нашим влиянием, снятие ликвидности в [B, X), L на входе и выходе. |
+| `shadow.py` | Режим shadow: feed → детектор → risk (без принуждения) → readiness → журнал; оценка в отдельном потоке после блока выхода; heartbeat, kill switch, мягкая остановка; исторический реплей. |
+| `runner.py` | Live: опрос новых блоков через RPC (`eth_getLogs` и полные блоки для выплат), детектор, risk, сделки. |
+| `cli.py` | `nlbot replay | shadow | live | report | kill`; для shadow — ротация лога и обработка SIGINT/SIGTERM. |
 
 ## Поток данных
 
 ```
                  конфиг TOML (сеть, адреса, стратегия, риск, пути)
                                  │
-  replay: HyperSync (history) ───┤──── shadow/live: RPC eth_getLogs + блоки (runner.RpcEventSource)
+  replay: HyperSync (history) ───┤──── shadow: WS newHeads+logs, HTTP запас (feed) │ live: RPC eth_getLogs + блоки (runner)
                                  ▼
         события (model) в порядке (блок, tx, лог)
                                  ▼
@@ -64,6 +73,18 @@ live есть в коде, но не запускался.
   liquidity_removed.
 - sim считается для тех же блоков: `cluster_sim.sim` с триггером S, D = (B − 1 − S) · 0,2 = 2,8 с (вход в
   конце блока B − 1) и правилом выхода H = 4 с. Совпадение блока входа проверяется assert'ом.
+
+### Shadow (этап 2), блоки и моменты одного сигнала
+
+- S — блок сигнала. Моменты (мс, часы машины): метка блока S (`blockTimestampMs` лога), получение лога (сразу
+  после `recv()`), сигнал детектора (после `eth_getTransactionByHash`), котировка, `eth_estimateGas`, подпись трёх
+  tx эфемерным ключом = «готово к отправке».
+- B — первый блок с меткой позже «готово» + `send_overhead_ms`: B = S + ⌊(готово − метка S) / 200 мс⌋ + 1.
+  Исторический реплей: «готово» = метка S + `historical_feed_ms` + измеренная обработка.
+- X = B + 20 (4 с). Когда голова ≥ X + 2: Quoter на конце B − 1 и X − 1, sim (вход в конце B − 1, H = 4 с) по
+  логам пула от Initialize до X, ModifyLiquidity < 0 в [B, X) — «снята раньше выхода», в (S, B) — «до входа».
+- risk работает без принуждения (`enforce=False`): одна позиция на время [S, оценка], стопы по результату Quoter
+  против sim и по снятию ликвидности. Kill-файл останавливает процесс shadow.
 
 ## Риск
 

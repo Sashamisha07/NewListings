@@ -1,9 +1,11 @@
-"""Журнал SQLite: каждый сигнал, каждая сделка и каждое событие риска; отчёт одной командой."""
+"""Журнал SQLite: сигналы, сделки, события риска; для shadow — запуски, задержка и гипотетический результат, heartbeat.
+
+Отчёт по журналу — nlbot.report.
+"""
 
 from __future__ import annotations
 
 import sqlite3
-import statistics
 import threading
 import time
 from pathlib import Path
@@ -25,6 +27,27 @@ CREATE TABLE IF NOT EXISTS trades (
 CREATE TABLE IF NOT EXISTS risk_events (
   id INTEGER PRIMARY KEY, ts REAL, mode TEXT, kind TEXT, reason TEXT, trade_id INTEGER
 );
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY, mode TEXT, source TEXT, started_ts REAL, stopped_ts REAL, stop_reason TEXT, ws_url TEXT, http_url TEXT,
+  head_start INTEGER, head_end INTEGER, from_block INTEGER, to_block INTEGER, sntp_offset_ms REAL, sntp_rtt_ms REAL,
+  ws_connects INTEGER, ws_failures INTEGER, ws_drops INTEGER, gaps INTEGER, gap_blocks INTEGER, gap_truncated_blocks INTEGER,
+  http_heads INTEGER, heads INTEGER, signals INTEGER, pools INTEGER, out_of_order INTEGER
+);
+CREATE TABLE IF NOT EXISTS shadow (
+  id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), signal_id INTEGER REFERENCES signals(id), source TEXT, pool_id TEXT,
+  token TEXT, signal_block INTEGER, signal_tx TEXT, signal_tx_index INTEGER, channel TEXT, block_ts_ms REAL, ts_ms_exact INTEGER,
+  recv_ms REAL, detected_ms REAL, quoted_ms REAL, estimated_ms REAL, signed_ms REAL, est_status TEXT, est_gas INTEGER,
+  quote_out TEXT, stake_wei TEXT, signed_bytes INTEGER, entry_block INTEGER, exit_block INTEGER, risk_decision TEXT,
+  risk_reason TEXT, status TEXT, error TEXT, eth_usd REAL, quote_tokens TEXT, sell_proceeds_wei TEXT, hyp_gross_usd REAL,
+  gas_usd REAL, hyp_net_usd REAL, l_entry TEXT, l_exit TEXT, liq_removed INTEGER, liq_removed_before_entry INTEGER,
+  liq_removed_block INTEGER, liq_removed_after_entry_ms REAL, n_window_swaps INTEGER, entry_ts INTEGER, exit_ts INTEGER,
+  sim_status TEXT, sim_usd REAL, sim_liq_removed INTEGER, stops TEXT
+);
+CREATE TABLE IF NOT EXISTS heartbeat (
+  id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), ts REAL, head INTEGER, heads INTEGER, channel TEXT, d_n INTEGER,
+  d_min REAL, d_p50 REAL, d_p90 REAL, d_max REAL, ws_connects INTEGER, ws_drops INTEGER, gaps INTEGER, rss_mb REAL,
+  pending INTEGER, signals INTEGER, pools INTEGER, out_of_order INTEGER
+);
 """
 
 TRADE_COLS = ["signal_id", "mode", "pool_id", "token", "signal_block", "entry_state_block", "buy_block", "buy_ts", "buy_tx",
@@ -35,6 +58,9 @@ SIGNAL_COLS = ["mode", "strategy", "pool_id", "token", "pool_init_block", "signa
                "detect_lag_s", "decision", "decision_reason"]
 
 
+SHADOW_TABLES = ("runs", "shadow", "heartbeat")
+
+
 class Journal:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,6 +69,7 @@ class Journal:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._cols = {t: [str(r[1]) for r in self.db.execute(f"PRAGMA table_info({t})")][1:] for t in SHADOW_TABLES}
 
     def _insert(self, table: str, cols: list[str], row: dict[str, Any]) -> int:
         unknown = set(row) - set(cols)
@@ -74,10 +101,27 @@ class Journal:
         return self._insert("risk_events", ["ts", "mode", "kind", "reason", "trade_id"],
                             {"ts": ts, "mode": mode, "kind": kind, "reason": reason, "trade_id": trade_id})
 
+    def insert(self, table: str, **row: Any) -> int:
+        """Строка в таблицу shadow-части журнала (runs, shadow, heartbeat); неизвестные колонки — ошибка."""
+        return self._insert(table, self._cols[table], row)
+
+    def update(self, table: str, row_id: int, **row: Any) -> None:
+        unknown = set(row) - set(self._cols[table])
+        if unknown:
+            raise KeyError(f"unknown {table} columns: {sorted(unknown)}")
+        vals = [str(v) if isinstance(v, int) and abs(v) >= 2**63 else v for v in row.values()]
+        with self._lock:
+            self.db.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in row)} WHERE id = ?", [*vals, row_id])
+            self.db.commit()
+
     def rows(self, table: str, mode: str | None = None) -> list[dict[str, Any]]:
         q = f"SELECT * FROM {table}" + (" WHERE mode = ?" if mode else "") + " ORDER BY id"
         with self._lock:
             return [dict(r) for r in self.db.execute(q, (mode,) if mode else ())]
+
+    def all_rows(self, table: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute(f"SELECT * FROM {table} ORDER BY id")]
 
     def clear_mode(self, mode: str) -> None:
         with self._lock:
@@ -88,40 +132,3 @@ class Journal:
     def close(self) -> None:
         self.db.close()
 
-
-def _fmt(x: float | None) -> str:
-    return "—" if x is None else f"{x:+.2f}"
-
-
-def report(j: Journal, mode: str | None = None) -> str:
-    sig = j.rows("signals", mode)
-    tr = j.rows("trades", mode)
-    ev = j.rows("risk_events", mode)
-    lines = [f"журнал {j.path} режим {mode or 'все'}: сигналов {len(sig)}, сделок {len(tr)}, событий риска {len(ev)}"]
-    res = [t["result_usd"] for t in tr if t["result_usd"] is not None]
-    exp = [t["expected_usd"] for t in tr if t["expected_usd"] is not None]
-    if res:
-        lines.append(f"факт: сумма {sum(res):+.2f} $, медиана {statistics.median(res):+.3f} $, в плюсе {sum(r > 0 for r in res)}/{len(res)}, "
-                     f"продано {sum(1 for t in tr if t['sold'])}/{len(tr)}")
-    if exp:
-        lines.append(f"симуляция: сумма {sum(exp):+.2f} $, медиана {statistics.median(exp):+.3f} $")
-    lat = [t["signal_to_buy_s"] for t in tr if t["signal_to_buy_s"] is not None]
-    if lat:
-        lines.append(f"задержка сигнал -> покупка: медиана {statistics.median(lat):.2f} с, макс {max(lat):.2f} с")
-    lines.append("")
-    lines.append("id | пул | блок сигнала | покупка | продажа | факт $ | сим $ | продано | выход | стоп")
-    for t in tr:
-        lines.append(f"{t['id']} | {str(t['pool_id'])[:10]} | {t['signal_block']} | {t['buy_block']} | {t['sell_block']} | "
-                     f"{_fmt(t['result_usd'])} | {_fmt(t['expected_usd'])} | {'да' if t['sold'] else 'нет'} | {t['exit_reason']} | "
-                     f"{t['stop_reason'] or ''}")
-    if ev:
-        lines.append("")
-        kinds: dict[str, int] = {}
-        for e in ev:
-            k = f"{e['kind']}:{e['reason']}"
-            kinds[k] = kinds.get(k, 0) + 1
-        lines.append("события риска: " + "; ".join(f"{k} x{n}" for k, n in kinds.items()))
-    rej = [s for s in sig if s["decision"] != "enter"]
-    if rej:
-        lines.append(f"сигналы без входа: {len(rej)} (" + ", ".join(sorted({str(s['decision_reason']) for s in rej})) + ")")
-    return "\n".join(lines)

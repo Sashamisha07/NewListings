@@ -1,7 +1,6 @@
-"""Работа в реальном времени: подписка на новые блоки/логи через RPC (shadow — без сделок, live — со сделками).
+"""Live: опрос новых блоков через RPC (eth_getLogs + полные блоки для выплат), детектор, risk, сделки.
 
-Этап 1: shadow — каркас (реальная подписка, детектор, журнал сигналов, решение risk; сделок нет).
-live собран из тех же частей, запускается только через cli live (флаг --live, фраза, ключ из env) и на этапе 1 не запускался.
+Запускается только через cli live (флаг --live, фраза, ключ из env) и не запускался. Shadow — nlbot.shadow.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .chain import ChainState, LogDecoder, RpcClient, funding_from_tx
+from .chain import ChainState, LogDecoder, RpcClient, funding_from_tx, normalize_log
 from .config import Config
 from .detector import Detector
 from .executor import Executor
@@ -47,9 +46,7 @@ class RpcEventSource:
             logs += self.rpc.call("eth_getLogs", [{"address": pm, "fromBlock": hex(lo), "toBlock": hex(hi), "topics": topics}])
         out: list[Event] = []
         for lg in logs:
-            norm = {**lg, "blockNumber": int(lg["blockNumber"], 16), "transactionIndex": int(lg["transactionIndex"], 16),
-                    "logIndex": int(lg["logIndex"], 16)}
-            ev = self.dec.decode(norm, self._txref(str(lg["transactionHash"]).lower()))
+            ev = self.dec.decode(normalize_log(lg), self._txref(str(lg["transactionHash"]).lower()))
             if ev is not None:
                 out.append(ev)
         for b in range(lo, hi + 1):
@@ -73,12 +70,10 @@ class Position:
 
 
 class Runner:
-    def __init__(self, cfg: Config, mode: str, rpc: RpcClient, journal: Journal, executor: Executor | None = None) -> None:
-        if mode not in ("shadow", "live"):
-            raise ValueError(mode)
-        if mode == "live" and executor is None:
-            raise ValueError("live needs an executor")
-        self.cfg, self.mode, self.rpc, self.journal, self.ex = cfg, mode, rpc, journal, executor
+    mode = "live"
+
+    def __init__(self, cfg: Config, rpc: RpcClient, journal: Journal, executor: Executor) -> None:
+        self.cfg, self.rpc, self.journal, self.ex = cfg, rpc, journal, executor
         self.strategy = load_strategy(cfg)
         self.detector = Detector(self.strategy)
         self.risk = RiskManager(cfg.risk, enforce=True)
@@ -119,17 +114,16 @@ class Runner:
             return
         dec = self.risk.can_enter()
         lag = (head - sig.block) * self.cfg.network.block_time_at(sig.block)
-        decision = "shadow_no_trade" if self.mode == "shadow" else ("enter" if dec.allowed else "blocked")
+        decision = "enter" if dec.allowed else "blocked"
         sid = self.journal.signal(mode=self.mode, strategy=self.strategy.name, pool_id=sig.pool.pool_id, token=sig.pool.token,
                                   pool_init_block=sig.pool.init.pos.block, signal_block=sig.block, signal_ts=time.time(),
                                   signal_tx=sig.swap.tx.hash, signal_addr=sig.swap.tx.sender, detect_lag_s=lag,
                                   decision=decision, decision_reason=dec.reason)
         log.info("signal %s block %d lag %.1fs -> %s (%s)", sig.pool.pool_id, sig.block, lag, decision, dec.reason)
-        if self.mode == "live" and dec.allowed:
+        if dec.allowed:
             self._enter(sig, sid)
 
     def _enter(self, sig: Signal, sid: int) -> None:
-        assert self.ex is not None
         stake_wei = int(self.cfg.risk.stake_usd / self.state.eth_usd() * 10**18)
         min_out = self.ex.buy_min_out(sig.pool, stake_wei)
         if min_out is None:
@@ -157,7 +151,7 @@ class Runner:
 
     def _tick(self, block: int) -> None:
         p = self.pos
-        if p is None or self.ex is None:
+        if p is None:
             return
         if block + 1 < p.sell_block and not p.liquidity_removed:
             return

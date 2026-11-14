@@ -8,6 +8,7 @@ anvil-dev (nlbot.anvil). В логах и журнале ключ не появ�
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,6 +46,11 @@ class Wallet:
             raise RuntimeError(f"private key env var {var} is not set")
         return cls(k)
 
+    @classmethod
+    def ephemeral(cls) -> Wallet:
+        """Случайный ключ в памяти (shadow: замер подписи). Адрес пустой, ключ нигде не сохраняется."""
+        return cls("0x" + secrets.token_hex(32))
+
     def sign(self, tx: dict[str, Any]) -> tuple[bytes, str]:
         s = self._acct.sign_transaction(tx)
         return bytes(s.raw_transaction), "0x" + bytes(s.hash).hex()
@@ -81,6 +87,13 @@ class LiveBackend(Backend):
         super().__init__(rpc)
 
 
+class DryBackend(Backend):
+    """Shadow: чтение через rpc, отправка запрещена."""
+
+    def send(self, tx: SignedTx) -> str:
+        raise PermissionError("shadow: sending transactions is disabled")
+
+
 class Executor:
     def __init__(self, cfg: Config, wallet: Wallet, backend: Backend, state: ChainState) -> None:
         self.cfg = cfg
@@ -94,6 +107,10 @@ class Executor:
     def sync_nonce(self) -> int:
         self._nonce = int(str(self.backend.rpc.call("eth_getTransactionCount", [self.wallet.address, "pending"])), 16)
         return self._nonce
+
+    def set_nonce(self, nonce: int) -> None:
+        """Nonce известен заранее (эфемерный адрес shadow: 0) — без запроса к узлу."""
+        self._nonce = nonce
 
     def _next_nonce(self) -> int:
         if self._nonce is None:
@@ -118,16 +135,26 @@ class Executor:
     def _zfo_buy(self, pool: OperatorPool) -> bool:
         return pool.quote == pool.init.key.currency0  # платим currency0 (ETH) -> zeroForOne
 
-    def buy_min_out(self, pool: OperatorPool, stake_wei: int) -> int | None:
-        q = self.state.quote_exact_in(pool.init.key, self._zfo_buy(pool), stake_wei)
-        return None if q is None else q * (10_000 - self.t.buy_slippage_bps) // 10_000
+    def buy_quote(self, pool: OperatorPool, stake_wei: int, block: str = "latest") -> int | None:
+        return self.state.quote_exact_in(pool.init.key, self._zfo_buy(pool), stake_wei, block)
 
-    def prepare_entry(self, pool: OperatorPool, stake_wei: int, min_out: int, base_fee: int, now_ts: int) -> list[SignedTx]:
-        """Покупка + подготовка продажи (approve токена в Permit2 и Permit2 -> UniversalRouter), подряд по nonce."""
+    def min_out(self, quote: int) -> int:
+        return quote * (10_000 - self.t.buy_slippage_bps) // 10_000
+
+    def buy_min_out(self, pool: OperatorPool, stake_wei: int) -> int | None:
+        q = self.buy_quote(pool, stake_wei)
+        return None if q is None else self.min_out(q)
+
+    def buy_calldata(self, pool: OperatorPool, stake_wei: int, min_out: int, now_ts: int) -> bytes:
         if pool.quote != self.c.native:
             raise ValueError("only native-ETH quoted pools are supported")
-        data = ur_swap_exact_in(pool.init.key, self._zfo_buy(pool), stake_wei, min_out, now_ts + self.t.deadline_s)
-        buy = self._sign("buy", self.c.universal_router, data, stake_wei, self.t.buy_gas_limit, base_fee)
+        return ur_swap_exact_in(pool.init.key, self._zfo_buy(pool), stake_wei, min_out, now_ts + self.t.deadline_s)
+
+    def prepare_entry(self, pool: OperatorPool, stake_wei: int, min_out: int, base_fee: int, now_ts: int,
+                      buy_gas: int | None = None) -> list[SignedTx]:
+        """Покупка + подготовка продажи (approve токена в Permit2 и Permit2 -> UniversalRouter), подряд по nonce."""
+        data = self.buy_calldata(pool, stake_wei, min_out, now_ts)
+        buy = self._sign("buy", self.c.universal_router, data, stake_wei, buy_gas or self.t.buy_gas_limit, base_fee)
         ap = self._sign("approve", pool.token, erc20_approve(self.c.permit2), 0, self.t.approve_gas_limit, base_fee)
         p2 = self._sign("permit2", self.c.permit2, permit2_approve(pool.token, self.c.universal_router), 0, self.t.approve_gas_limit,
                         base_fee)

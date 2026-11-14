@@ -111,6 +111,33 @@ class ReplayCfg:
 
 
 @dataclass(frozen=True)
+class ShadowCfg:
+    ws_url: str
+    http_url: str
+    connect_timeout_s: float
+    reconnect_min_s: float
+    reconnect_max_s: float
+    head_stale_s: float
+    http_poll_s: float
+    getlogs_chunk_blocks: int
+    max_gap_blocks: int
+    funding_refresh_s: float
+    funding_ondemand_min_s: float
+    pending_init_max_blocks: int
+    heartbeat_s: float
+    log_file: Path
+    log_max_bytes: int
+    log_backups: int
+    report_path: Path
+    estimate_gas: bool
+    signer_balance_wei: int
+    send_overhead_ms: float
+    historical_feed_ms: float
+    sim: bool
+    sntp_server: str
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path
     network: Network
@@ -123,6 +150,7 @@ class Config:
     journal_path: Path
     fork: ForkCfg
     replay: ReplayCfg
+    shadow: ShadowCfg
 
 
 def _path(p: str) -> Path:
@@ -143,6 +171,9 @@ def load_config(path: str | Path) -> Config:
     rep = dict(raw["replay"])
     for k in ("research_scripts_dir", "targets_csv", "cache_dir", "out_dir"):
         rep[k] = _path(rep[k])
+    sh = dict(raw["shadow"])
+    for k in ("log_file", "report_path"):
+        sh[k] = _path(sh[k])
     return Config(
         path=p.resolve(),
         network=Network(**raw["network"]),
@@ -155,4 +186,5 @@ def load_config(path: str | Path) -> Config:
         journal_path=_path(raw["journal"]["path"]),
         fork=ForkCfg(**fork),
         replay=ReplayCfg(**rep),
+        shadow=ShadowCfg(**sh),
     )

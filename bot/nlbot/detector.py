@@ -4,7 +4,8 @@
 - реестр адресов, получивших ETH через контракт выплат (до блока события);
 - Initialize ждёт первого ModifyLiquidity пула в той же транзакции, затем стратегия классифицирует пул;
 - первый своп-сигнал в пуле оператора выдаётся один раз.
-События нужно подавать в порядке (блок, индекс tx, индекс лога).
+События нужно подавать в порядке (блок, индекс tx, индекс лога). strict=False (shadow: логи двух подписок WS могут
+прийти вперемешку) — событие не по порядку считается в stats.out_of_order и обрабатывается.
 """
 
 from __future__ import annotations
@@ -28,11 +29,13 @@ class DetectorStats:
     rejects: dict[str, int] = field(default_factory=dict)
     swaps_in_operator_pools: int = 0
     signals: int = 0
+    out_of_order: int = 0
 
 
 class Detector:
-    def __init__(self, strategy: Strategy) -> None:
+    def __init__(self, strategy: Strategy, strict: bool = True) -> None:
         self.strategy = strategy
+        self.strict = strict
         self.funded: dict[str, Pos] = {}  # адрес -> позиция первой выплаты
         self.pending: dict[str, PoolInitialized] = {}
         self.pools: dict[str, OperatorPool] = {}
@@ -70,8 +73,11 @@ class Detector:
     def on_event(self, ev: Event) -> Signal | None:
         pos = ev.pos
         if self._last is not None and pos < self._last:
-            raise ValueError(f"events out of order: {pos} after {self._last}")
-        self._last = pos
+            if self.strict:
+                raise ValueError(f"events out of order: {pos} after {self._last}")
+            self.stats.out_of_order += 1
+        else:
+            self._last = pos
         self.stats.events += 1
         if isinstance(ev, FundingTx):
             self._on_funding(ev)
@@ -86,6 +92,13 @@ class Detector:
                 self._classify(init, ev if ev.tx.hash == init.tx.hash else None)
             return None
         return self._on_swap(ev)
+
+    def prune(self, before_block: int) -> int:
+        """Забыть Initialize без ModifyLiquidity, созданные раньше before_block (память долгого shadow)."""
+        old = [k for k, v in self.pending.items() if v.pos.block < before_block]
+        for k in old:
+            del self.pending[k]
+        return len(old)
 
     def _on_swap(self, ev: Swapped) -> Signal | None:
         init = self.pending.pop(ev.pool_id, None)
