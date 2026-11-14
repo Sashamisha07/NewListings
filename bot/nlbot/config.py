@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -178,9 +179,13 @@ def load_config(path: str | Path) -> Config:
     for k in ("log_file", "report_path"):
         sh[k] = _path(sh[k])
     sh["exit_variants_s"] = tuple(float(x) for x in sh["exit_variants_s"])
+    net = dict(raw["network"])
+    env_token = os.environ.get("ENVIO_API_TOKEN", "").strip()
+    if env_token:  # токен HyperSync — из окружения сервера, не из репозитория
+        net["hypersync_token"] = env_token
     return Config(
         path=p.resolve(),
-        network=Network(**raw["network"]),
+        network=Network(**net),
         contracts=Contracts(**contracts),
         topics=Topics(**topics),
         reference=Reference(**raw["reference"]),

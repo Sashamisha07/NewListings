@@ -122,6 +122,12 @@ WantedBy=multi-user.target
 `systemctl enable --now nlbot-shadow`. После остановки через kill-файл `Restart=on-failure` процесс не
 перезапускает: shadow завершается с кодом 0. Перед новым запуском — `nlbot kill --clear`.
 
+#### Токен HyperSync на сервере
+
+Токен HyperSync (`ENVIO_API_TOKEN`) задаётся переменной окружения на сервере, в репозиторий он не попадает. Без него
+история сигналов не читается, и shadow падает с HTTP 401. Токен берут в своём аккаунте envio.dev. Windows, PowerShell:
+`setx ENVIO_API_TOKEN "<токен>"`, затем открыть новое окно PowerShell. Значение в чат присылать не нужно.
+
 #### Что смотреть в отчёте (`nlbot report --mode shadow`)
 
 - Строка запуска: длительность, обрывы WS и пропуски блоков (должны быть единицы и дозаполнены).
