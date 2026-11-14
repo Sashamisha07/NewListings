@@ -67,7 +67,7 @@ class Trading:
     entry_delay_target_s: float
     buy_slippage_bps: int
     sell_min_out_wei: int
-    exit_after_s: float
+    exit_after_signal_s: float
     priority_fee_wei: int
     max_fee_multiplier: int
     buy_gas_limit: int
@@ -135,6 +135,7 @@ class ShadowCfg:
     historical_feed_ms: float
     sim: bool
     sntp_server: str
+    exit_variants_s: tuple[float, ...]
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,7 @@ def load_config(path: str | Path) -> Config:
     sh = dict(raw["shadow"])
     for k in ("log_file", "report_path"):
         sh[k] = _path(sh[k])
+    sh["exit_variants_s"] = tuple(float(x) for x in sh["exit_variants_s"])
     return Config(
         path=p.resolve(),
         network=Network(**raw["network"]),

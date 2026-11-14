@@ -1,11 +1,14 @@
-"""Отчёт по журналу (markdown): сделки replay/live и раздел shadow (задержка, гипотетический результат, ликвидность, стопы)."""
+"""Отчёт по журналу (markdown): сделки replay/live и раздел shadow (задержка, гипотетический результат, ликвидность, стопы,
+варианты выхода); CSV вариантов выхода (exit_rows / write_exits_csv)."""
 
 from __future__ import annotations
 
+import csv
 import statistics
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from .journal import Journal
@@ -146,9 +149,56 @@ def shadow_section(j: Journal) -> list[str]:
                        f"{_ms(s['recv_to_ready'])} | {_ms(s['block_to_ready']) if src == 'live' else '—'} | {_fmt(r['hyp_net_usd'], 3)} | "
                        f"{_fmt(r['sim_usd'], 3)} | {r['liq_removed_block'] or ''} | {r['risk_reason']} | {r['stops'] or ''} |")
         out.append("")
+    out += exits_section(exit_rows(j, 0.0))
     if ev:
         out.append("События risk (shadow): " + "; ".join(f"{k} x{n}" for k, n in Counter(f"{e['kind']}:{e['reason']}" for e in ev).items()))
     return out
+
+
+EXIT_COLS = ["shadow_id", "source", "pool_id", "signal_block", "signal_utc", "risk_decision", "risk_reason", "proc_ms",
+             "ready_after_block_ms", "entry_block", "entry_offset_blocks", "exit_after_signal_s", "exit_block", "hold_blocks",
+             "exit_status", "n_window_swaps", "hyp_net_usd", "hyp_gross_usd", "gas_usd", "sim_status", "sim_usd", "liq_removed",
+             "liq_removed_block", "liq_removed_after_entry_ms", "liq_removed_before_entry"]
+
+
+def exit_rows(j: Journal, historical_feed_ms: float) -> list[dict[str, Any]]:
+    """Строка на (сигнал shadow, вариант выхода). ready_after_block_ms — момент «готово» от метки блока S, по которому
+    выбран B: live — signed − block_ts; historical — historical_feed_ms + (signed − recv)."""
+    sh = {r["id"]: r for r in j.all_rows("shadow")}
+    out = []
+    for e in j.all_rows("shadow_exits"):
+        r = sh[e["shadow_id"]]
+        proc = r["signed_ms"] - r["recv_ms"] if r["signed_ms"] is not None and r["recv_ms"] is not None else None
+        ready = (r["signed_ms"] - r["block_ts_ms"] if r["source"] == "live" else None if proc is None else historical_feed_ms + proc)
+        out.append({"source": r["source"], "pool_id": r["pool_id"], "signal_block": r["signal_block"],
+                    "signal_utc": _utc(r["block_ts_ms"] / 1000), "risk_decision": r["risk_decision"], "risk_reason": r["risk_reason"],
+                    "proc_ms": proc, "ready_after_block_ms": ready, "entry_block": r["entry_block"],
+                    "entry_offset_blocks": r["entry_block"] - r["signal_block"], "hold_blocks": e["exit_block"] - r["entry_block"],
+                    "liq_removed_before_entry": r["liq_removed_before_entry"], **{k: v for k, v in e.items() if k != "id"}})
+    return out
+
+
+def write_exits_csv(rows: Sequence[dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, EXIT_COLS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+
+def exits_section(rows: Sequence[dict[str, Any]]) -> list[str]:
+    """Сводка вариантов выхода «через N с после сигнала» (все источники, кроме synthetic)."""
+    if not rows:
+        return []
+    out = ["### Варианты выхода (через N с после сигнала S)", "",
+           "| N, с | сигналов | оценено | Quoter нетто | sim | снятий L до выхода (мс после блока входа) |", "|---|---|---|---|---|---|"]
+    for v in sorted({r["exit_after_signal_s"] for r in rows}):
+        rs = [r for r in rows if r["exit_after_signal_s"] == v]
+        ok = [r for r in rs if r["exit_status"] == "evaluated"]
+        rem = [_ms(r["liq_removed_after_entry_ms"]) for r in ok if r["liq_removed"]]
+        out.append(f"| {v:g} | {len(rs)} | {len(ok)} | {money([r['hyp_net_usd'] for r in ok if r['hyp_net_usd'] is not None])} | "
+                   f"{money([r['sim_usd'] for r in ok if r['sim_usd'] is not None])} | {len(rem)} ({', '.join(rem) or '—'}) |")
+    return out + [""]
 
 
 def report(j: Journal, mode: str | None = None) -> str:

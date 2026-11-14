@@ -1,9 +1,10 @@
 """Режим shadow: живая сеть, только чтение. Сигнал -> задержка до «готово к отправке» -> гипотетический результат.
 
 Поток: feed (WS newHeads + logs, HTTP запасной канал) -> детектор -> на сигнал: решение risk (без принуждения:
-что сделал бы бот), стадии готовности (readiness), блок гипотетического входа B (latency.entry_block) и выхода X.
-Когда голова доходит до X + 2, оценка (hypo.Evaluator) идёт в отдельном потоке, результат — в журнал и в risk
-(стопы «сработали бы»). Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
+что сделал бы бот), стадии готовности (readiness), блок гипотетического входа B (latency.entry_block) и выхода
+X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, entry_after_exit) и вариантов X_v
+(shadow.exit_variants_s). Когда голова доходит до max(X, X_v) + 2, оценка (hypo.Evaluator) идёт в отдельном
+потоке, результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
 Остановка: stop (SIGINT/SIGTERM из cli), --seconds или kill-файл (kill switch). Транзакции не отправляются.
 Исторический реплей (run_historical): тот же путь по логам прошедших блоков; метки «получено» — локальные,
 поэтому стадии от метки блока для него не считаются, а вход B берётся с принятой задержкой канала historical_feed_ms.
@@ -29,7 +30,7 @@ from .journal import Journal
 from .latency import block_ts_ms, entry_block
 from .model import LiquidityModified, OperatorPool, PoolInitialized, Signal, TxRef
 from .readiness import ReadyProbe, now_ms
-from .risk import Outcome, RiskManager
+from .risk import Outcome, RiskManager, entry_vs_exit, exit_block
 from .simref import SimReference
 from .strategy import load_strategy
 
@@ -169,7 +170,7 @@ class Shadow:
         if it.recv_ms is not None and exact and it.channel == "ws":
             self.deltas.add(it.recv_ms, ts_ms)
         for p in self.pending:
-            if p.future is None and n >= p.window.exit_block + 2:
+            if p.future is None and n >= p.window.last_block + 2:
                 p.future = self.workers.submit(self.eval.evaluate, p.window)
         for p in [p for p in self.pending if p.future is not None and p.future.done()]:
             self._collect(p)
@@ -229,18 +230,19 @@ class Shadow:
         eth_usd = self._eth_usd_now() if live else self.state.eth_usd(hex(sig.block))
         recv = it.recv_ms if it.recv_ms is not None else start_ms
         dec = self.risk.can_enter(ts_ms / 1000)
+        stake_wei = int(self.cfg.risk.stake_usd / eth_usd * 10**18)
+        base_fee = self.base_fee if live else (hdr["base_fee"] if hdr else 0)
+        r = self.probe.run(sig.pool, stake_wei, base_fee, int(ts_ms // 1000), "latest" if live else hex(sig.block))
+        ready = r.signed_ms if live else ts_ms + self.sh.historical_feed_ms + (r.signed_ms - recv)
+        net = self.cfg.network
+        b = entry_block(sig.block, ts_ms, ready, net.block_time_at(sig.block) * 1000, self.sh.send_overhead_ms)
+        x = exit_block(net, sig.block, self.cfg.trading.exit_after_signal_s)
+        dec = entry_vs_exit(b, x) if dec.allowed else dec  # B >= X: не входить (risk_reason = entry_after_exit)
         sid = self.j.signal(mode=MODE, strategy=self.strategy.name, pool_id=sig.pool.pool_id, token=sig.pool.token,
                             pool_init_block=sig.pool.init.pos.block, signal_block=sig.block, signal_ts=ts_ms / 1000,
                             signal_tx=sig.swap.tx.hash, signal_addr=sig.swap.tx.sender,
                             detect_lag_s=(recv - ts_ms) / 1000 if live else None,
                             decision="would_enter" if dec.allowed else "would_skip", decision_reason=dec.reason)
-        stake_wei = int(self.cfg.risk.stake_usd / eth_usd * 10**18)
-        base_fee = self.base_fee if live else (hdr["base_fee"] if hdr else 0)
-        r = self.probe.run(sig.pool, stake_wei, base_fee, int(ts_ms // 1000), "latest" if live else hex(sig.block))
-        ready = r.signed_ms if live else ts_ms + self.sh.historical_feed_ms + (r.signed_ms - recv)
-        bt = self.cfg.network.block_time_at(sig.block)
-        b = entry_block(sig.block, ts_ms, ready, bt * 1000, self.sh.send_overhead_ms)
-        x = b + self.cfg.network.seconds_to_blocks(self.cfg.trading.exit_after_s, b)
         if dec.allowed:
             self.risk.on_open(sid, self.cfg.risk.stake_usd)
         row = self.j.insert("shadow", run_id=self.run_id, signal_id=sid, source="live" if live else "historical", pool_id=sig.pool.pool_id,
@@ -252,7 +254,8 @@ class Shadow:
                             risk_decision="would_enter" if dec.allowed else "would_skip", risk_reason=dec.reason, status="pending")
         log.info("SIGNAL pool %s block %d (%s): recv->ready %.0f ms, entry %d exit %d, risk %s", sig.pool.pool_id, sig.block, it.channel,
                  r.signed_ms - recv, b, x, dec.reason)
-        w = Window(sig.pool, sig.block, sig.swap.pos.tx_index, ts_ms, b, x, stake_wei, r.est_gas)
+        w = Window(sig.pool, sig.block, sig.swap.pos.tx_index, ts_ms, b, x, stake_wei, r.est_gas,
+                   tuple((v, exit_block(net, sig.block, v)) for v in self.sh.exit_variants_s))
         self.pending.append(Pending(row, sid, w, dec.allowed))
 
     def _collect(self, p: Pending, wait: bool = False) -> None:
@@ -266,15 +269,19 @@ class Shadow:
             if p.entered:
                 self.risk.open_trade = None
             return
+        variants: dict[float, dict[str, Any]] = res.pop("variants")
+        status = "done" if res.pop("exit_status") == "evaluated" else "entry_after_exit"
+        for v, vr in variants.items():
+            self.j.insert("shadow_exits", shadow_id=p.row_id, exit_after_signal_s=v, **vr)
         stops: list[str] = []
-        if p.entered:
+        if p.entered and status == "done":
             fact = res["hyp_net_usd"] if res["hyp_net_usd"] is not None else (res["hyp_gross_usd"] or 0.0)
             o = Outcome(p.signal_id, float(res["exit_ts"]), self.cfg.risk.stake_usd, fact, res.get("sim_usd"), True,
                         liquidity_removed=bool(res["liq_removed"]))
             stops = self.risk.on_close(o)
             for s in stops:
                 self.j.risk_event(o.closed_ts, MODE, "would_halt", s, p.signal_id)
-        self.j.update("shadow", p.row_id, status="done", stops=";".join(stops) or None, **res)
+        self.j.update("shadow", p.row_id, status=status, stops=";".join(stops) or None, **res)
         log.info("evaluated row %d: quoter net %s $, sim %s $, liquidity removed %s, stops %s", p.row_id, res["hyp_net_usd"],
                  res.get("sim_usd"), res["liq_removed"], stops or "-")
 

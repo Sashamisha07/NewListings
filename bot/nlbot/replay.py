@@ -2,7 +2,8 @@
 
 1. Отбор пулов (targets_csv, вход C, период из конфига). Детектору передаётся только окно блоков вокруг
    создания пула; пул и сигнал он находит сам по логам (Initialize/ModifyLiquidity/Swap + выплаты 0xf4ff).
-2. Покупка в блоке сигнал + ceil(entry_delay_target_s / blocktime), продажа через exit_after_s после включения покупки.
+2. Покупка в блоке сигнал + ceil(entry_delay_target_s / blocktime), продажа в блоке S + exit_after_signal_s / blocktime
+   (risk.exit_block); покупка не раньше продажи — пропуск (entry_after_exit).
 3. Форк, переигрывание tx пула между входом и выходом, продажа (forkrun). Пулы — параллельно на разных портах.
 4. Ожидание sim (simref) для тех же блоков; risk — по хронологии, без принуждения (что сработало бы).
 5. Журнал SQLite + CSV в data/bot/.
@@ -24,7 +25,7 @@ from .forkrun import ForkPlan, ForkResult, ForkRunner
 from .history import History
 from .journal import Journal
 from .model import OperatorPool, Signal
-from .risk import Outcome, RiskManager
+from .risk import Outcome, RiskManager, entry_vs_exit, exit_block
 from .strategy import load_strategy
 
 log = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ class Job:
 
     signal: Signal
     target: Target | None
-    skipped: str | None = None  # причина пропуска входа (позиция уже открыта)
+    skipped: str | None = None  # причина пропуска входа (позиция открыта, entry_after_exit)
     plan: ForkPlan | None = None
     result: ForkResult | None = None
     sim: dict[str, Any] | None = None
@@ -122,7 +123,10 @@ def plan_job(cfg: Config, hist: History, job: Job) -> None:
     assert s is not None
     net = cfg.network
     buy_block = s.block + net.seconds_to_blocks(cfg.trading.entry_delay_target_s, s.block)
-    sell_block = buy_block + net.seconds_to_blocks(cfg.trading.exit_after_s, buy_block)
+    sell_block = exit_block(net, s.block, cfg.trading.exit_after_signal_s)
+    if not (ok := entry_vs_exit(buy_block, sell_block)).allowed:
+        job.skipped = ok.reason
+        return
     txs, ts = hist.pool_txs(s.pool.pool_id, s.pool.token, buy_block, sell_block + 1)
     txs = [x for x in txs if x.block < sell_block]
     missing = [b for b in range(buy_block, sell_block + 1) if b not in ts]
@@ -162,8 +166,7 @@ def run_replay(cfg: Config, limit: int | None = None) -> tuple[list[Job], list[T
             job.skipped = "position_open"
         else:
             plan_job(cfg, hist, job)
-            assert job.plan is not None
-            busy_until = job.plan.sell_block
+            busy_until = job.plan.sell_block if job.plan is not None else busy_until
         jobs.append(job)
         log.info("signal %s block %d target=%s skipped=%s", s.pool.pool_id[:10], s.block, job.target is not None, job.skipped)
     ports: Queue[int] = Queue()

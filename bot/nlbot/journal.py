@@ -1,4 +1,5 @@
-"""Журнал SQLite: сигналы, сделки, события риска; для shadow — запуски, задержка и гипотетический результат, heartbeat.
+"""Журнал SQLite: сигналы, сделки, события риска; для shadow — запуски, задержка и гипотетический результат
+(основной выход — shadow, варианты выхода — shadow_exits), heartbeat.
 
 Отчёт по журналу — nlbot.report.
 """
@@ -43,6 +44,12 @@ CREATE TABLE IF NOT EXISTS shadow (
   liq_removed_block INTEGER, liq_removed_after_entry_ms REAL, n_window_swaps INTEGER, entry_ts INTEGER, exit_ts INTEGER,
   sim_status TEXT, sim_usd REAL, sim_liq_removed INTEGER, stops TEXT
 );
+CREATE TABLE IF NOT EXISTS shadow_exits (
+  id INTEGER PRIMARY KEY, shadow_id INTEGER REFERENCES shadow(id), exit_after_signal_s REAL, exit_block INTEGER, exit_status TEXT,
+  sell_proceeds_wei TEXT, hyp_gross_usd REAL, gas_usd REAL, hyp_net_usd REAL, l_exit TEXT, liq_removed INTEGER,
+  liq_removed_block INTEGER, liq_removed_after_entry_ms REAL, n_window_swaps INTEGER, exit_ts INTEGER, sim_status TEXT,
+  sim_usd REAL, sim_liq_removed INTEGER
+);
 CREATE TABLE IF NOT EXISTS heartbeat (
   id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), ts REAL, head INTEGER, heads INTEGER, channel TEXT, d_n INTEGER,
   d_min REAL, d_p50 REAL, d_p90 REAL, d_max REAL, ws_connects INTEGER, ws_drops INTEGER, gaps INTEGER, rss_mb REAL,
@@ -58,7 +65,7 @@ SIGNAL_COLS = ["mode", "strategy", "pool_id", "token", "pool_init_block", "signa
                "detect_lag_s", "decision", "decision_reason"]
 
 
-SHADOW_TABLES = ("runs", "shadow", "heartbeat")
+SHADOW_TABLES = ("runs", "shadow", "shadow_exits", "heartbeat")
 
 
 class Journal:
@@ -102,7 +109,7 @@ class Journal:
                             {"ts": ts, "mode": mode, "kind": kind, "reason": reason, "trade_id": trade_id})
 
     def insert(self, table: str, **row: Any) -> int:
-        """Строка в таблицу shadow-части журнала (runs, shadow, heartbeat); неизвестные колонки — ошибка."""
+        """Строка в таблицу shadow-части журнала (SHADOW_TABLES); неизвестные колонки — ошибка."""
         return self._insert(table, self._cols[table], row)
 
     def update(self, table: str, row_id: int, **row: Any) -> None:

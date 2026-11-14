@@ -1,6 +1,8 @@
 """Live: опрос новых блоков через RPC (eth_getLogs + полные блоки для выплат), детектор, risk, сделки.
 
 Запускается только через cli live (флаг --live, фраза, ключ из env) и не запускался. Shadow — nlbot.shadow.
+Выход: продажа в блоке X = risk.exit_block(S, exit_after_signal_s); если покупка не успевает раньше X (следующий
+блок после головы >= X) — вход не делается (entry_after_exit); покупка, включённая в блок >= X, продаётся сразу.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from .executor import Executor
 from .history import History
 from .journal import Journal
 from .model import Event, LiquidityModified, Signal, TxRef
-from .risk import Outcome, RiskManager
+from .risk import Outcome, RiskManager, entry_vs_exit, exit_block
 from .strategy import load_strategy
 
 log = logging.getLogger(__name__)
@@ -113,6 +115,9 @@ class Runner:
         if sig is None:
             return
         dec = self.risk.can_enter()
+        x = exit_block(self.cfg.network, sig.block, self.strategy.exit_after_signal_s())
+        if dec.allowed:
+            dec = entry_vs_exit(head + 1, x)
         lag = (head - sig.block) * self.cfg.network.block_time_at(sig.block)
         decision = "enter" if dec.allowed else "blocked"
         sid = self.journal.signal(mode=self.mode, strategy=self.strategy.name, pool_id=sig.pool.pool_id, token=sig.pool.token,
@@ -121,9 +126,9 @@ class Runner:
                                   decision=decision, decision_reason=dec.reason)
         log.info("signal %s block %d lag %.1fs -> %s (%s)", sig.pool.pool_id, sig.block, lag, decision, dec.reason)
         if dec.allowed:
-            self._enter(sig, sid)
+            self._enter(sig, sid, x)
 
-    def _enter(self, sig: Signal, sid: int) -> None:
+    def _enter(self, sig: Signal, sid: int, sell_block: int) -> None:
         stake_wei = int(self.cfg.risk.stake_usd / self.state.eth_usd() * 10**18)
         min_out = self.ex.buy_min_out(sig.pool, stake_wei)
         if min_out is None:
@@ -146,8 +151,7 @@ class Runner:
                                  buy_block=bb, buy_tx=txs[0].hash, stake_usd=self.cfg.risk.stake_usd, stake_wei=str(stake_wei))
         self.risk.on_open(tid, self.cfg.risk.stake_usd)
         tokens = self.state.erc20_balance(sig.pool.token, self.ex.wallet.address)
-        hold = self.cfg.network.seconds_to_blocks(self.strategy.exit_after_s(), bb)
-        self.pos = Position(sig, tid, bb, bb + hold, tokens)
+        self.pos = Position(sig, tid, bb, sell_block, tokens)
 
     def _tick(self, block: int) -> None:
         p = self.pos

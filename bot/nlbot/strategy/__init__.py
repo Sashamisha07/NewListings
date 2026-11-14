@@ -13,7 +13,7 @@ def load_strategy(cfg: Config) -> Strategy:
     name = str(cfg.strategy["name"])
     if name not in STRATEGIES:
         raise ValueError(f"unknown strategy {name!r}; known: {sorted(STRATEGIES)}")
-    return STRATEGIES[name](cfg.strategy, cfg.contracts.position_manager, cfg.trading.exit_after_s)
+    return STRATEGIES[name](cfg.strategy, cfg.contracts.position_manager, cfg.trading.exit_after_signal_s)
 
 
 __all__ = ["Strategy", "Verdict", "load_strategy"]

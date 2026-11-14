@@ -3,7 +3,7 @@
 Каталог scripts/ задаётся в конфиге (replay.research_scripts_dir) и добавляется в sys.path только здесь;
 нужен опциональный набор зависимостей `replay` (pandas, numpy, pyarrow) и локальные parquet исследования.
 Модель: cluster_sim.sim (resim), вход D секунд после блока сигнала в КОНЦЕ блока, выход в конце блока
-entry + exit_after_s; ставка в $; газ и комиссии — как в исследовании.
+entry + hold (несколько удержаний за один вызов — expect_many); ставка в $; газ и комиссии — как в исследовании.
 Shadow (expect_live): события пула берутся из логов сети, а не из parquet; base fee — заголовки блоков входа и
 выхода; курс ETH/USD часа, которого нет в CSV исследования, — курс референсного пула. Протокольная комиссия
 (ProtocolFeeUpdated) не читается и принимается равной 0, как у пулов фермы без хука.
@@ -32,22 +32,30 @@ class SimReference:
         self.cs.setup_globals([bf])
         self._data.update(d)
 
-    def expect(self, pool_id: str, signal_block: int, signal_ts: int, entry_delay_s: float, exit_after_s: float,
+    def expect(self, pool_id: str, signal_block: int, signal_ts: int, entry_delay_s: float, hold_s: float,
                stake_usd: float) -> dict[str, Any]:
+        return self.expect_many(pool_id, signal_block, signal_ts, entry_delay_s, [hold_s], stake_usd)[0]
+
+    def expect_many(self, pool_id: str, signal_block: int, signal_ts: int, entry_delay_s: float, holds_s: list[float],
+                    stake_usd: float) -> list[dict[str, Any]]:
+        """Строка sim на каждое удержание holds_s (секунд от конца блока входа), в том же порядке."""
         d = self._data[pool_id]
-        rule = f"H{exit_after_s:g}"
-        setattr(self.cs, "RULES", ((rule, exit_after_s),))  # noqa: B010  правило выхода sim задаётся глобалом модуля
+        rules = tuple((f"H{h:g}", h) for h in holds_s)
+        setattr(self.cs, "RULES", rules)  # noqa: B010  правило выхода sim задаётся глобалом модуля
         dd = dict(d, trig_block=signal_block, trig_ts=signal_ts, trig_addr="BOT_SIGNAL")
-        rows: list[dict[str, Any]] = self.cs.sim(dd, entry_delay_s, stake_usd)
-        r = rows[0]
+        by_rule = {str(r["rule"]): r for r in self.cs.sim(dd, entry_delay_s, stake_usd)}
         mods = d["ev"][1]
-        if r.get("status") == "entered":
-            eb, xb = int(r["entry_block"]), int(r["exit_block"])
-            r["liq_removed_before_exit"] = any(eb < int(m[0]) <= xb and int(m[6]) < 0 for m in mods)
-        return r
+        out = []
+        for name, _ in rules:
+            r = by_rule[name]
+            if r.get("status") == "entered":
+                eb, xb = int(r["entry_block"]), int(r["exit_block"])
+                r["liq_removed_before_exit"] = any(eb < int(m[0]) <= xb and int(m[6]) < 0 for m in mods)
+            out.append(r)
+        return out
 
     def expect_live(self, d: dict[str, Any], base_fees: dict[int, int], eth_usd_by_hour: dict[int, float], entry_delay_s: float,
-                    exit_after_s: float, stake_usd: float) -> dict[str, Any]:
+                    holds_s: list[float], stake_usd: float) -> list[dict[str, Any]]:
         """sim по событиям пула из сети (формат check2_enter_all.load_all); глобалы sim дополняются данными сети."""
         np: Any = importlib.import_module("numpy")
         g = self.cs.CT._G
@@ -61,6 +69,6 @@ class SimReference:
         pid = str(d["pool"]["pool_id"])
         self._data[pid] = d
         try:
-            return self.expect(pid, int(d["trig_block"]), int(d["trig_ts"]), entry_delay_s, exit_after_s, stake_usd)
+            return self.expect_many(pid, int(d["trig_block"]), int(d["trig_ts"]), entry_delay_s, holds_s, stake_usd)
         finally:
             del self._data[pid]

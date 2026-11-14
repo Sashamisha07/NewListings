@@ -44,5 +44,5 @@ class Strategy(ABC):
         """Swap.sender, по которым фильтровать подписку на свопы."""
 
     @abstractmethod
-    def exit_after_s(self) -> float:
-        """Удержание позиции: секунд после блока включения покупки."""
+    def exit_after_signal_s(self) -> float:
+        """Выход: секунд после блока сигнала (не после покупки)."""

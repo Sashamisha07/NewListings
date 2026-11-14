@@ -20,7 +20,7 @@ from .base import Strategy, Verdict
 class Farm1ca0abb8(Strategy):
     name = "farm_1ca0abb8"
 
-    def __init__(self, params: dict[str, Any], position_manager: str, trading_exit_after_s: float) -> None:
+    def __init__(self, params: dict[str, Any], position_manager: str, exit_after_signal_s: float) -> None:
         self.payout_contract = str(params["payout_contract"]).lower()
         self.payout_selector = str(params["payout_selector"]).lower()
         self.fee = int(params["pool_fee"])
@@ -33,7 +33,7 @@ class Farm1ca0abb8(Strategy):
         self.swap_sender = str(params["farm_swap_sender"]).lower()
         self.cluster = {str(a).lower() for a in params["cluster"]}
         self.position_manager = position_manager.lower()
-        self._exit_after_s = trading_exit_after_s
+        self._exit_after_signal_s = exit_after_signal_s
 
     def funding_contracts(self) -> list[str]:
         return [self.payout_contract]
@@ -88,5 +88,5 @@ class Farm1ca0abb8(Strategy):
     def signal_routers(self) -> list[str]:
         return [self.swap_sender]
 
-    def exit_after_s(self) -> float:
-        return self._exit_after_s
+    def exit_after_signal_s(self) -> float:
+        return self._exit_after_signal_s

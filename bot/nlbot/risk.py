@@ -10,7 +10,9 @@
   (1) ликвидность пула снята до нашего выхода — сразу, с первого случая;
   (2) после >= sim_check_min_trades сделок со значением симуляции: mean((факт_i - сим_i) / ставка_i) < -sim_shortfall_limit;
   (3) любая ошибка исполнения продажи;
-- kill switch: существование kill-файла немедленно закрывает вход.
+- kill switch: существование kill-файла немедленно закрывает вход;
+- правило выхода: продажа первой в блоке X = S + exit_after_signal_s / время блока (от блока сигнала S, не от
+  покупки); если покупка попала бы в блок B >= X, вход не делается (entry_after_exit).
 В режиме enforce=False (replay) решения только записываются («сработал бы стоп»), kill-файл не трогается.
 """
 
@@ -21,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .config import RiskCfg
+from .config import Network, RiskCfg
 
 STOP_LIQUIDITY = "liquidity_removed_before_exit"
 STOP_SIM = "actual_worse_than_sim"
@@ -31,6 +33,7 @@ BLOCK_HALTED = "halted"
 BLOCK_OPEN = "position_open"
 BLOCK_TURNOVER = "turnover_limit"
 BLOCK_DAILY = "daily_loss_limit"
+BLOCK_ENTRY_AFTER_EXIT = "entry_after_exit"
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,18 @@ class Outcome:
     sold: bool
     sell_error: bool = False
     liquidity_removed: bool = False
+
+
+def exit_block(net: Network, signal_block: int, exit_after_signal_s: float) -> int:
+    """Блок продажи X: через exit_after_signal_s после блока сигнала (в блоках — вверх, по времени блока сигнала)."""
+    return signal_block + net.seconds_to_blocks(exit_after_signal_s, signal_block)
+
+
+def entry_vs_exit(entry_block: int, exit_blk: int) -> Decision:
+    """Вход в блоке entry_block допустим, только если он раньше блока выхода."""
+    if entry_block >= exit_blk:
+        return Decision(False, BLOCK_ENTRY_AFTER_EXIT)
+    return Decision(True, "ok")
 
 
 def utc_day(ts: float) -> str:

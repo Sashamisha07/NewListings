@@ -107,6 +107,11 @@ def cmd_report(cfg: Config, a: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report(j, a.mode), encoding="utf-8")
     print(f"отчёт: {out}")
+    if a.exits_csv:
+        from .report import exit_rows, write_exits_csv
+
+        write_exits_csv(exit_rows(j, cfg.shadow.historical_feed_ms), Path(a.exits_csv))
+        print(f"варианты выхода: {a.exits_csv}")
     j.close()
     return 0
 
@@ -141,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     rp = sub.add_parser("report", help="отчёт по журналу")
     rp.add_argument("--mode", default=None)
     rp.add_argument("--out", default=None, help="файл markdown (по умолчанию shadow.report_path или var/report_<режим>.md)")
+    rp.add_argument("--exits-csv", default=None, help="CSV вариантов выхода shadow (строка на сигнал × N)")
     k = sub.add_parser("kill", help="немедленно остановить вход (kill-файл)")
     k.add_argument("--clear", action="store_true", help="снять kill-файл")
     k.add_argument("--reason", default=None)

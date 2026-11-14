@@ -1,6 +1,7 @@
 # nlbot: бот для пулов фермы 0x1ca0abb8 (Uniswap v4, Base)
 
-Бот находит пул оператора, ждёт покупки кластера фермы, покупает на $10 и продаёт всё через 4 с.
+Бот находит пул оператора, ждёт покупки кластера фермы, покупает на $10 и продаёт всё через N с после блока сигнала
+(`trading.exit_after_signal_s`, сейчас 8 с; выбор — `docs/bot_exit_rule.md`).
 Архитектура описана в `docs/ARCHITECTURE.md`, итог replay этапа 1 — в `docs/bot_stage1_replay.md`, статус — в
 `bot/STATUS.md`. Все адреса и параметры лежат в конфиге `bot/configs/base_farm_1ca0abb8.toml`.
 
@@ -26,6 +27,7 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 | Shadow + синтетический сигнал по свежему блоку раз в 30 с (замер задержки) | `var/venv/bin/nlbot shadow --synthetic <pool_id>:<блок Initialize>` |
 | Исторический реплей живого режима по диапазону блоков | `var/venv/bin/nlbot shadow --from-block A --to-block B` |
 | Отчёт shadow (markdown в `var/shadow_report.md`) | `var/venv/bin/nlbot report --mode shadow` |
+| То же + CSV вариантов выхода (строка на сигнал × N) | `var/venv/bin/nlbot report --mode shadow --exits-csv data/bot/exit_rule_trades.csv` |
 | Live: реальные сделки, см. ниже | `BOT_PRIVATE_KEY=… var/venv/bin/nlbot live --live` |
 | Отчёт по журналу (markdown в `var/report_replay.md`, путь — `--out`) | `var/venv/bin/nlbot report --mode replay` |
 | Kill switch: немедленно закрыть вход | `var/venv/bin/nlbot kill --reason "…"` |
@@ -64,8 +66,10 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 - **На сигнал.** Решение risk (без принуждения: «вошёл бы / пропустил бы»). Затем стадии готовности: Quoter →
   calldata → `eth_estimateGas` от эфемерного адреса с балансом через state override → подпись buy, approve и
   Permit2.approve **случайным ключом в памяти**, который сразу выбрасывается. Ничего не отправляется.
-  Гипотетический вход B — первый блок после момента «готово»; выход X = B + 20 блоков (4 с). Когда голова
-  проходит X + 2, считаются результат Quoter и sim, а также снятие ликвидности. Всё пишется в журнал (таблицы
+  Гипотетический вход B — первый блок после момента «готово»; выход X = S + N / 0,2 с (N = `exit_after_signal_s`,
+  отсчёт от блока сигнала S). Если B ≥ X, вход не делается (`risk_reason = entry_after_exit`). Кроме основного X
+  оцениваются варианты `shadow.exit_variants_s` (3…8 с, таблица `shadow_exits`). Когда голова проходит
+  max(X, X_v) + 2, считаются результат Quoter и sim, а также снятие ликвидности. Всё пишется в журнал (таблицы
   `runs`, `shadow`, `heartbeat`, `signals`, `risk_events`).
 - **Остановка.** SIGINT/SIGTERM, `--seconds` или kill-файл (`nlbot kill`). Запущенные оценки дожидаются
   завершения, итоги запуска пишутся в `runs`, отчёт — в `var/shadow_report.md`. Если kill-файл уже есть, shadow

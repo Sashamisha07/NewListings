@@ -1,8 +1,9 @@
 """Гипотетический результат сигнала shadow по реальным следующим блокам (после того как блок выхода вышел).
 
-Блоки: S — сигнал, B — гипотетическая покупка (первая в блоке B, latency.entry_block), X = B + hold — продажа
-первой в блоке X (hold = exit_after_s / время блока = 20 блоков). Состояние «перед покупкой» — конец B − 1,
-«перед продажей» — конец X − 1.
+Блоки: S — сигнал, B — гипотетическая покупка (первая в блоке B, latency.entry_block), X = S + N / время блока —
+продажа первой в блоке X (правило выхода «через N с после сигнала», risk.exit_block). Состояние «перед покупкой» —
+конец B − 1, «перед продажей» — конец X − 1. Кроме основного X (trading.exit_after_signal_s) оцениваются варианты
+shadow.exit_variants_s — те же формулы для каждого X_v; вариант с X_v <= B получает статус entry_after_exit.
 
 Два способа, оба — eth_call/логи реальной сети, без транзакций:
 1. Quoter (консервативно, БЕЗ нашего влияния): токены = quoteExactInputSingle(ставка) на конце B − 1; выручка =
@@ -15,7 +16,7 @@
 Газ к Quoter-результату: eth_estimateGas покупки × 2 (продажа принята равной покупке) × (base fee B + priority);
 approve/Permit2 и L1-комиссия не учитываются (на этапе 1 вместе ≈ $0,001).
 Снятие ликвидности: ModifyLiquidity пула с отрицательной дельтой в блоках [B, X) — после нашей покупки и до
-продажи; отдельно — в (S, B), то есть до входа. Плюс активная L (StateView) на конце B − 1 и X − 1.
+продажи (для каждого X); отдельно — в (S, B), то есть до входа. Плюс активная L (StateView) на конце B − 1 и X − 1.
 """
 
 from __future__ import annotations
@@ -43,6 +44,11 @@ class Window:
     exit_block: int
     stake_wei: int
     est_gas: int | None
+    variants: tuple[tuple[float, int], ...] = ()  # (секунд после сигнала, блок X_v)
+
+    @property
+    def last_block(self) -> int:
+        return max([self.exit_block] + [x for _, x in self.variants])
 
 
 def liquidity_removals(mods: list[LiquidityModified], lo: int, hi: int) -> list[LiquidityModified]:
@@ -67,7 +73,7 @@ class Evaluator:
 
     def _pool_logs(self, w: Window) -> tuple[list[Swapped], list[LiquidityModified], dict[int, int]]:
         flt = {"address": self.cfg.contracts.pool_manager, "topics": [None, w.pool.pool_id]}
-        raw = get_logs(self.rpc, flt, w.pool.init.pos.block, w.exit_block, self.cfg.shadow.getlogs_chunk_blocks)
+        raw = get_logs(self.rpc, flt, w.pool.init.pos.block, w.last_block, self.cfg.shadow.getlogs_chunk_blocks)
         swaps: list[Swapped] = []
         mods: list[LiquidityModified] = []
         ts: dict[int, int] = {}
@@ -83,41 +89,55 @@ class Evaluator:
         return swaps, mods, ts
 
     def evaluate(self, w: Window) -> dict[str, Any]:
-        key, pid = w.pool.init.key, w.pool.pool_id
+        """Результат основного выхода (колонки таблицы shadow) + "variants": {секунды: результат варианта}."""
+        key = w.pool.init.key
         zfo = w.pool.quote == key.currency0
-        hb, hx = self._header(w.entry_block), self._header(w.exit_block)
+        hb = self._header(w.entry_block)
         swaps, mods, ts = self._pool_logs(w)
-        rem = liquidity_removals(mods, w.entry_block, w.exit_block)
-        before = liquidity_removals(mods, w.signal_block + 1, w.entry_block)
-        pre_b, pre_x = hex(w.entry_block - 1), hex(w.exit_block - 1)
+        pre_b = hex(w.entry_block - 1)
         eth_usd = self.state.eth_usd(pre_b)
         tokens = self.state.quote_exact_in(key, zfo, w.stake_wei, pre_b)
-        proceeds = self.state.quote_exact_in(key, not zfo, tokens, pre_x) if tokens else None
+        before = liquidity_removals(mods, w.signal_block + 1, w.entry_block)
+        xs = sorted({w.exit_block} | {x for _, x in w.variants if x > w.entry_block})
+        hx = {x: self._header(x) for x in xs if x > w.entry_block}
+        sims = self._sim(w, swaps, mods, ts, {w.entry_block: hb["base_fee"]} | {x: h["base_fee"] for x, h in hx.items()}, eth_usd,
+                         [x for x in xs if x in hx])
+        common = {"eth_usd": eth_usd, "quote_tokens": str(tokens) if tokens is not None else None,
+                  "l_entry": str(self.state.liquidity(w.pool.pool_id, pre_b)), "liq_removed_before_entry": int(bool(before)),
+                  "entry_ts": hb["timestamp"]}
+        res = {x: self._exit(w, x, hb, hx[x], swaps, mods, tokens, eth_usd, zfo) | sims.get(x, {}) for x in hx}
+        out: dict[str, Any] = common | (res[w.exit_block] if w.exit_block in res else {"exit_status": "entry_after_exit"})
+        out["variants"] = {s: res.get(x, {"exit_status": "entry_after_exit"}) | {"exit_block": x} for s, x in w.variants}
+        return out
+
+    def _exit(self, w: Window, x: int, hb: dict[str, Any], hx: dict[str, Any], swaps: list[Swapped], mods: list[LiquidityModified],
+              tokens: int | None, eth_usd: float, zfo: bool) -> dict[str, Any]:
+        pre_x = hex(x - 1)
+        proceeds = self.state.quote_exact_in(w.pool.init.key, not zfo, tokens, pre_x) if tokens else None
         gas_wei = 2 * w.est_gas * (hb["base_fee"] + self.cfg.trading.priority_fee_wei) if w.est_gas else None
         gross = (proceeds - w.stake_wei) / 1e18 * eth_usd if proceeds is not None else None
-        out: dict[str, Any] = {
-            "eth_usd": eth_usd, "quote_tokens": str(tokens) if tokens is not None else None,
-            "sell_proceeds_wei": str(proceeds) if proceeds is not None else None, "hyp_gross_usd": gross,
+        rem = liquidity_removals(mods, w.entry_block, x)
+        return {
+            "exit_status": "evaluated", "sell_proceeds_wei": str(proceeds) if proceeds is not None else None, "hyp_gross_usd": gross,
             "gas_usd": gas_wei / 1e18 * eth_usd if gas_wei is not None else None,
             "hyp_net_usd": gross - gas_wei / 1e18 * eth_usd if gross is not None and gas_wei is not None else None,
-            "l_entry": str(self.state.liquidity(pid, pre_b)), "l_exit": str(self.state.liquidity(pid, pre_x)),
-            "liq_removed": int(bool(rem)), "liq_removed_before_entry": int(bool(before)),
+            "l_exit": str(self.state.liquidity(w.pool.pool_id, pre_x)), "liq_removed": int(bool(rem)),
             "liq_removed_block": rem[0].pos.block if rem else None,
             "liq_removed_after_entry_ms": (self._header(rem[0].pos.block)["ts_ms"] - hb["ts_ms"]) if rem else None,
-            "n_window_swaps": sum(1 for s in swaps if w.entry_block <= s.pos.block < w.exit_block),
-            "entry_ts": hb["timestamp"], "exit_ts": hx["timestamp"],
+            "n_window_swaps": sum(1 for s in swaps if w.entry_block <= s.pos.block < x), "exit_ts": hx["timestamp"],
         }
-        out.update(self._sim(w, swaps, mods, ts, {w.entry_block: hb["base_fee"], w.exit_block: hx["base_fee"]}, eth_usd))
-        return out
 
     def _header(self, block: int) -> dict[str, Any]:
         h = self.rpc.call("eth_getBlockByNumber", [hex(block), False])
         return {"timestamp": int(h["timestamp"], 16), "ts_ms": block_ts_ms(h)[0], "base_fee": int(h.get("baseFeePerGas") or "0x0", 16)}
 
     def _sim(self, w: Window, swaps: list[Swapped], mods: list[LiquidityModified], ts: dict[int, int], base_fees: dict[int, int],
-             eth_usd: float) -> dict[str, Any]:
+             eth_usd: float, exits: list[int]) -> dict[int, dict[str, Any]]:
+        """sim для каждого блока выхода из exits: {X: {sim_status, sim_usd, sim_liq_removed}}."""
         if self.sim is None:
-            return {"sim_status": "disabled"}
+            return {x: {"sim_status": "disabled"} for x in exits}
+        if not exits:
+            return {}
         init: PoolInitialized = w.pool.init
         init_ts = ts.get(init.pos.block) or self._header(init.pos.block)["timestamp"]
         sig_ts = int(w.signal_ts_ms // 1000)
@@ -125,13 +145,17 @@ class Evaluator:
                s.tick, s.fee, "", False, s.tx.hash, s.pos.tx_index) for s in swaps]
         m_ = [(m.pos.block, m.pos.log_index, ts.get(m.pos.block, 0), m.sender, m.tick_lower, m.tick_upper, m.liquidity_delta)
               for m in mods]
-        d = {"pool": sim_pool_dict(w.pool, init_ts, self.state.decimals(w.pool.token)), "ev": (s_, m_, []), "data_end": w.exit_block,
+        d = {"pool": sim_pool_dict(w.pool, init_ts, self.state.decimals(w.pool.token)), "ev": (s_, m_, []), "data_end": max(exits),
              "trig_block": w.signal_block, "trig_ts": sig_ts, "trig_txi": w.signal_tx_index}
         bt = self.cfg.network.block_time_at(w.signal_block)
         delay = round((w.entry_block - 1 - w.signal_block) * bt, 6)
-        r = self.sim.expect_live(d, base_fees, {sig_ts // 3600 * 3600: eth_usd}, delay, self.cfg.trading.exit_after_s,
-                                 self.cfg.risk.stake_usd)
-        if r.get("status") == "entered" and int(round(float(r["entry_block"]))) != w.entry_block - 1:
-            raise AssertionError(f"sim entry block {r['entry_block']} != {w.entry_block - 1}")
-        return {"sim_status": str(r.get("status")), "sim_usd": r.get("result_usd"),
-                "sim_liq_removed": int(bool(r.get("liq_removed_before_exit"))) if "liq_removed_before_exit" in r else None}
+        holds = [round((x - w.entry_block) * bt, 6) for x in exits]  # конец B − 1 -> конец X − 1
+        rows = self.sim.expect_live(d, base_fees, {sig_ts // 3600 * 3600: eth_usd}, delay, holds, self.cfg.risk.stake_usd)
+        out: dict[int, dict[str, Any]] = {}
+        for x, r in zip(exits, rows, strict=True):
+            if r.get("status") == "entered":
+                if int(round(float(r["entry_block"]))) != w.entry_block - 1 or int(r["exit_block"]) != x - 1:
+                    raise AssertionError(f"sim blocks {r['entry_block']}/{r['exit_block']} != {w.entry_block - 1}/{x - 1}")
+            out[x] = {"sim_status": str(r.get("status")), "sim_usd": r.get("result_usd"),
+                      "sim_liq_removed": int(bool(r.get("liq_removed_before_exit"))) if "liq_removed_before_exit" in r else None}
+        return out
