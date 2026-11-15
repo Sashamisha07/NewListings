@@ -5,7 +5,10 @@
 X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, entry_after_exit) и вариантов X_v
 (shadow.exit_variants_s). Когда голова доходит до max(X, X_v, конец окна liq_win) + 2, оценка идёт в отдельном потоке
 (shadow_eval.EvalQueue), результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Позиция risk освобождается по X.
-Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS.
+Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS, число rpc_error. Временные ошибки RPC (RpcFailure
+после повторов клиента) события не роняют: запись в feed_events (rpc_error), WARNING, работа продолжается. Сторож (watchdog)
+завершает процесс с ненулевым кодом, если heartbeat не писался дольше watchdog_kill_s.
+Сигналы, найденные при дозаполнении пропуска (канал gap), — запоздалые: source = late, живой замер задержки они не портят.
 Остановка: stop (SIGINT/SIGTERM из cli), --seconds или kill-файл (kill switch). Транзакции не отправляются.
 Исторический реплей (run_historical): тот же путь по логам прошедших блоков; метки «получено» — локальные,
 поэтому стадии от метки блока для него не считаются, а вход B берётся с принятой задержкой канала historical_feed_ms.
@@ -16,9 +19,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from typing import Any
 
-from .chain import ChainState, LogDecoder, RpcClient, get_logs, normalize_log
+import requests
+
+from .chain import ChainState, LogDecoder, RpcClient, RpcError, RpcFailure, normalize_log
 from .clock import HeadDeltas, sntp_offset
 from .config import Config
 from .detector import Detector
@@ -31,34 +37,32 @@ from .model import LiquidityModified, OperatorPool, PoolInitialized, Signal, TxR
 from .readiness import ReadyProbe, now_ms
 from .risk import RiskManager, entry_vs_exit, exit_block
 from .shadow_eval import MODE, EvalQueue, Pending
+from .shadow_synth import synthetic_signal
 from .simref import SimReference
 from .strategy import load_strategy
+from .sysinfo import rss_mb
+from .throttle import Throttle
+from .watchdog import Watchdog
 
 log = logging.getLogger(__name__)
-
-
-def rss_mb() -> float | None:
-    try:
-        with open("/proc/self/status", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024.0
-    except OSError:
-        return None
-    return None
 
 
 class Shadow:
     def __init__(self, cfg: Config, journal: Journal, stop: threading.Event) -> None:
         self.cfg, self.j, self.stop, self.sh = cfg, journal, stop, cfg.shadow
-        self.rpc = RpcClient(self.sh.http_url, cfg.network.rpc_user_agent, retries=3, timeout=15.0)
+        sh = self.sh
+        throttle = Throttle(sh.rpc_min_interval_s, sh.rpc_backoff_base_s, sh.rpc_backoff_max_s, sh.rpc_backoff_jitter, sh.rpc_retry_after_max_s,
+                            sleep=stop.wait)
+        self.rpc = RpcClient(sh.http_url, cfg.network.rpc_user_agent, retries=sh.rpc_retries, timeout=sh.rpc_timeout_s, throttle=throttle)
+        self.watchdog = Watchdog(sh)
+        self.events: Counter[str] = Counter()  # события канала этого запуска по видам (feed_events)
         self.state = ChainState(self.rpc, cfg)
         self.strategy = load_strategy(cfg)
         self.detector = Detector(self.strategy, strict=False)
         self.dec = LogDecoder(cfg)
         self.risk = RiskManager(cfg.risk, enforce=False)
         self.probe = ReadyProbe(cfg, self.rpc, self.state)
-        self.queue = EvalQueue(cfg, journal, self.risk, Evaluator(cfg, self.rpc, self.state, self._load_sim()))
+        self.queue = EvalQueue(cfg, journal, self.risk, Evaluator(cfg, self.rpc, self.state, self._load_sim()), self.event)
         self.hist = History(cfg)
         self.deltas = HeadDeltas()
         self.run_id = 0
@@ -92,11 +96,24 @@ class Shadow:
                                     sntp_rtt_ms=off[1] if off else None, **extra)
         log.info("shadow run %d (%s); sntp %s", self.run_id, source, f"offset {off[0]:+.1f} ms rtt {off[1]:.1f} ms" if off else "unavailable")
 
-    def _refresh_funding(self, to_block: int, cache: bool) -> None:
+    def event(self, kind: str, block_from: int | None = None, block_to: int | None = None, tx: str | None = None, detail: str = "") -> None:
+        """Событие канала/RPC в журнал (feed_events) и в счётчики heartbeat."""
+        self.events[kind] += 1
+        self.j.insert("feed_events", run_id=self.run_id, ts=time.time(), kind=kind, block_from=block_from, block_to=block_to, tx=tx,
+                      detail=detail)
+
+    def _refresh_funding(self, to_block: int, cache: bool, tolerant: bool = False) -> None:
+        """tolerant: в живом цикле сбой HyperSync (сеть, 5xx) не роняет shadow — повтор через funding_refresh_s; на старте — ошибка."""
         lo = self.funded_to or int(self.cfg.strategy["payout_scan_from_block"])
-        if to_block >= lo:
-            self.detector.preload_funding(self.hist.funding(self.strategy.funding_contracts(), lo, to_block + 1, cache))
-            self.funded_to = to_block + 1
+        try:
+            if to_block >= lo:
+                self.detector.preload_funding(self.hist.funding(self.strategy.funding_contracts(), lo, to_block + 1, cache))
+                self.funded_to = to_block + 1
+        except (requests.RequestException, RuntimeError) as e:
+            if not tolerant:
+                raise
+            log.warning("funding refresh failed (%s): retry in %.0f s", e, self.sh.funding_refresh_s)
+            self.event("funding_error", block_to=to_block, detail=str(e)[:300])
         self._t_funding = time.time()
 
     def _finish(self, reason: str, stats: FeedStats) -> None:
@@ -105,7 +122,8 @@ class Shadow:
         self.j.update("runs", self.run_id, stopped_ts=time.time(), stop_reason=reason, head_end=self.head, heads=self.heads,
                       signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order, ws_connects=stats.ws_connects,
                       ws_failures=stats.ws_failures, ws_drops=stats.ws_drops, gaps=stats.gaps, gap_blocks=stats.gap_blocks,
-                      gap_truncated_blocks=stats.gap_truncated_blocks, http_heads=stats.http_heads)
+                      gaps_skipped=stats.gaps_skipped, gap_skipped_blocks=stats.gap_skipped_blocks, rpc_errors=self.events["rpc_error"],
+                      rpc_retries=self.rpc.retried, http_heads=stats.http_heads)
         log.info("shadow stop (%s): heads %d, head %d, operator pools %d, signals %d", reason, self.heads, self.head,
                  st.pools_accepted, st.signals)
 
@@ -114,8 +132,9 @@ class Shadow:
         self._start("live", head_start=head)
         self._refresh_funding(head, cache=False)
         self.synthetic = (synthetic, synthetic_every_s) if synthetic else None
-        feed = LiveFeed(self.sh, self.cfg.network.rpc_user_agent, self.rpc, self.filters, self.stop)
+        feed = LiveFeed(self.sh, self.cfg.network.rpc_user_agent, self.rpc, self.filters, self.stop, self.event)
         t0, reason = time.time(), "stop signal"
+        self.watchdog.start()
         for it in feed.items():
             if it.kind == "head":
                 self._on_head(it, feed)
@@ -128,6 +147,7 @@ class Shadow:
                 reason = "kill switch"
                 break
         self.stop.set()
+        self.watchdog.stop()
         self._heartbeat(feed.stats)
         self._finish(reason, feed.stats)
 
@@ -153,24 +173,35 @@ class Shadow:
         self.detector.prune(n - self.sh.pending_init_max_blocks)
         now = time.time()
         if now - self._t_funding >= self.sh.funding_refresh_s:
-            self._refresh_funding(n, cache=False)
+            self._refresh_funding(n, cache=False, tolerant=True)
         if self.synthetic and it.recv_ms is not None and now - self._t_synth >= self.synthetic[1]:
             self._t_synth = now
-            self._synthetic(it, ts_ms, exact)
+            synthetic_signal(self, it, ts_ms, exact)
         if now - self._t_heartbeat >= self.sh.heartbeat_s:
             self._t_heartbeat = now
             self._heartbeat(feed.stats)
 
-    def _txref(self, h: str) -> TxRef:
+    def txref(self, h: str) -> TxRef:
         t = self.rpc.call("eth_getTransactionByHash", [h])
+        if t is None:
+            raise RpcFailure(f"eth_getTransactionByHash {h}: node returned null")
         return TxRef(h, str(t["from"]).lower(), str(t.get("to") or "").lower())
 
     def _on_log(self, it: FeedItem) -> None:
+        """Сбой RPC на этом логе (после повторов клиента) не роняет цикл: rpc_error в журнал, WARNING, дальше."""
+        try:
+            self._handle_log(it)
+        except (RpcFailure, RpcError) as e:
+            h = str(it.data.get("transactionHash"))
+            log.warning("rpc error on log of block %d tx %s (%s): event skipped", it.block, h, it.channel)
+            self.event("rpc_error", block_from=it.block, block_to=it.block, tx=h, detail=str(e)[:300])
+
+    def _handle_log(self, it: FeedItem) -> None:
         start = now_ms()
         n = normalize_log(it.data)
         h = str(it.data["transactionHash"]).lower()
         need_tx = str(it.data["topics"][0]).lower() in (self.cfg.topics.initialize, self.cfg.topics.swap)
-        ev = self.dec.decode(n, self._txref(h) if need_tx else TxRef(h, "", ""))
+        ev = self.dec.decode(n, self.txref(h) if need_tx else TxRef(h, "", ""))
         if ev is None:
             return
         if isinstance(ev, LiquidityModified):
@@ -187,24 +218,31 @@ class Shadow:
         same = liq if liq.tx.hash == init.tx.hash else None
         if self.strategy.classify_pool(init, same, True).accepted and time.time() - self._t_funding >= self.sh.funding_ondemand_min_s:
             log.info("template pool %s by unknown creator: refresh funding", init.pool_id)
-            self._refresh_funding(init.pos.block, cache=False)
+            self._refresh_funding(init.pos.block, cache=False, tolerant=True)
 
-    def _eth_usd_now(self) -> float:
+    def eth_usd_now(self) -> float:
         t, v = self._eth_usd
         if time.time() - t > 60:
-            v = self.state.eth_usd()
+            try:
+                v = self.state.eth_usd()
+            except (RpcFailure, RpcError) as e:
+                if v == 0.0:
+                    raise
+                log.warning("eth/usd refresh failed (%s): previous rate %.2f kept", e, v)
             self._eth_usd = (time.time(), v)
         return v
 
     def _on_signal(self, sig: Signal, it: FeedItem, start_ms: float, detected_ms: float) -> None:
         """start_ms — начало обработки лога (для исторического реплея это и есть «получено»)."""
-        live = it.recv_ms is not None
+        late = it.channel == "gap"  # найден при дозаполнении пропуска: запоздалый, считается как исторический
+        live = it.recv_ms is not None and not late
+        source = "late" if late else "live" if live else "historical"
         src = it.data if "blockTimestamp" in it.data else self.rpc.call("eth_getBlockByNumber", [hex(sig.block), False])
         ts_ms, exact = block_ts_ms(src, "blockTimestamp" if src is it.data else "timestamp",
                                    "blockTimestampMs" if src is it.data else "timestampMs")
         hdr = None if live else self.state.header(hex(sig.block))
-        eth_usd = self._eth_usd_now() if live else self.state.eth_usd(hex(sig.block))
-        recv = it.recv_ms if it.recv_ms is not None else start_ms
+        eth_usd = self.eth_usd_now() if live else self.state.eth_usd(hex(sig.block))
+        recv = it.recv_ms if live and it.recv_ms is not None else start_ms
         dec = self.risk.can_enter(ts_ms / 1000)
         stake_wei = int(self.cfg.risk.stake_usd / eth_usd * 10**18)
         base_fee = self.base_fee if live else (hdr["base_fee"] if hdr else 0)
@@ -221,7 +259,7 @@ class Shadow:
                             decision="would_enter" if dec.allowed else "would_skip", decision_reason=dec.reason)
         if dec.allowed:
             self.risk.on_open(sid, self.cfg.risk.stake_usd)
-        row = self.j.insert("shadow", run_id=self.run_id, signal_id=sid, source="live" if live else "historical", pool_id=sig.pool.pool_id,
+        row = self.j.insert("shadow", run_id=self.run_id, signal_id=sid, source=source, pool_id=sig.pool.pool_id,
                             token=sig.pool.token, signal_block=sig.block, signal_tx=sig.swap.tx.hash, signal_tx_index=sig.swap.pos.tx_index,
                             channel=it.channel, block_ts_ms=ts_ms, ts_ms_exact=int(exact), recv_ms=recv, detected_ms=detected_ms,
                             quoted_ms=r.quoted_ms, estimated_ms=r.estimated_ms, signed_ms=r.signed_ms, est_status=r.est_status,
@@ -235,36 +273,13 @@ class Shadow:
                    liq_window_blocks(net, b, self.sh.liq_window_from_s, self.sh.liq_window_to_s))
         self.queue.add(Pending(row, sid, w, dec.allowed))
 
-    def _synthetic(self, it: FeedItem, ts_ms: float, exact: bool) -> None:
-        """Синтетика: свежий заголовок как «сигнал» по известному пулу — те же стадии на живом блоке, без оценки результата."""
-        assert self.synthetic is not None and it.recv_ms is not None
-        pool = self.synthetic[0]
-        self.rpc.call("eth_getTransactionByBlockNumberAndIndex", [hex(it.block), "0x0"])  # замена поиска tx.from сигнала
-        det = now_ms()
-        stake_wei = int(self.cfg.risk.stake_usd / self._eth_usd_now() * 10**18)
-        r = self.probe.run(pool, stake_wei, self.base_fee, int(ts_ms // 1000))
-        b = entry_block(it.block, ts_ms, r.signed_ms, self.cfg.network.block_time_at(it.block) * 1000, self.sh.send_overhead_ms)
-        self.j.insert("shadow", run_id=self.run_id, source="synthetic", pool_id=pool.pool_id, token=pool.token, signal_block=it.block,
-                      channel=it.channel, block_ts_ms=ts_ms, ts_ms_exact=int(exact), recv_ms=it.recv_ms, detected_ms=det,
-                      quoted_ms=r.quoted_ms, estimated_ms=r.estimated_ms, signed_ms=r.signed_ms, est_status=r.est_status,
-                      est_gas=r.est_gas, quote_out=str(r.quote_out) if r.quote_out is not None else None, stake_wei=str(stake_wei),
-                      signed_bytes=r.signed_bytes, entry_block=b, status="latency_only")
-
     def _heartbeat(self, fs: FeedStats) -> None:
-        d, st = self.deltas.take(), self.detector.stats
+        d, st, rss, rpc_err = self.deltas.take(), self.detector.stats, rss_mb(), self.events["rpc_error"]
         self.j.insert("heartbeat", run_id=self.run_id, ts=time.time(), head=self.head, heads=self.heads, channel=fs.channel,
                       d_n=d["n"], d_min=d["min"], d_p50=d["p50"], d_p90=d["p90"], d_max=d["max"], ws_connects=fs.ws_connects,
-                      ws_drops=fs.ws_drops, gaps=fs.gaps, rss_mb=rss_mb(), pending=len(self.queue.pending), signals=st.signals,
-                      pools=st.pools_accepted, out_of_order=st.out_of_order)
-        log.info("heartbeat head %d heads %d channel %s recv-ts p50 %s ms, pools %d signals %d, rss %.0f MB", self.head, self.heads,
-                 fs.channel, None if d["p50"] is None else round(d["p50"]), st.pools_accepted, st.signals, rss_mb() or 0)
-
-    def load_pool(self, pool_id: str, init_block: int) -> OperatorPool:
-        """Пул по id и блоку Initialize (для синтетики): Initialize + ModifyLiquidity той же tx -> стратегия."""
-        t = self.cfg.topics
-        flt = {"address": self.cfg.contracts.pool_manager, "topics": [[t.initialize, t.modify_liquidity], pool_id.lower()]}
-        evs = [self.dec.decode(normalize_log(lg), self._txref(str(lg["transactionHash"]).lower()))
-               for lg in get_logs(self.rpc, flt, init_block, init_block, 1)]
-        init = next(e for e in evs if isinstance(e, PoolInitialized))
-        liq = next(e for e in evs if isinstance(e, LiquidityModified) and e.tx.hash == init.tx.hash)
-        return self.strategy.make_pool(init, liq)
+                      ws_drops=fs.ws_drops, gaps=fs.gaps, gaps_skipped=fs.gaps_skipped, rpc_errors=rpc_err, rpc_retries=self.rpc.retried,
+                      rss_mb=rss, pending=len(self.queue.pending), signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order)
+        log.info("heartbeat head %d heads %d channel %s recv-ts p50 %s ms, pools %d signals %d, rss %.0f MB, rpc_error %d, retries %d, "
+                 "gap_skipped %d", self.head, self.heads, fs.channel, None if d["p50"] is None else round(d["p50"]), st.pools_accepted,
+                 st.signals, rss, rpc_err, self.rpc.retried, fs.gaps_skipped)
+        self.watchdog.beat()

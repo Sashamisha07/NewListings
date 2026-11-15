@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS risk_events (
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY, mode TEXT, source TEXT, started_ts REAL, stopped_ts REAL, stop_reason TEXT, ws_url TEXT, http_url TEXT,
   head_start INTEGER, head_end INTEGER, from_block INTEGER, to_block INTEGER, sntp_offset_ms REAL, sntp_rtt_ms REAL,
-  ws_connects INTEGER, ws_failures INTEGER, ws_drops INTEGER, gaps INTEGER, gap_blocks INTEGER, gap_truncated_blocks INTEGER,
+  ws_connects INTEGER, ws_failures INTEGER, ws_drops INTEGER, gaps INTEGER, gap_blocks INTEGER,
   http_heads INTEGER, heads INTEGER, signals INTEGER, pools INTEGER, out_of_order INTEGER
 );
 CREATE TABLE IF NOT EXISTS shadow (
@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS shadow_exits (
   liq_removed_block INTEGER, liq_removed_after_entry_ms REAL, n_window_swaps INTEGER, exit_ts INTEGER, sim_status TEXT,
   sim_usd REAL, sim_liq_removed INTEGER
 );
+CREATE TABLE IF NOT EXISTS feed_events (
+  id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), ts REAL, kind TEXT, block_from INTEGER, block_to INTEGER, tx TEXT, detail TEXT
+);
 CREATE TABLE IF NOT EXISTS heartbeat (
   id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES runs(id), ts REAL, head INTEGER, heads INTEGER, channel TEXT, d_n INTEGER,
   d_min REAL, d_p50 REAL, d_p90 REAL, d_max REAL, ws_connects INTEGER, ws_drops INTEGER, gaps INTEGER, rss_mb REAL,
@@ -66,13 +69,16 @@ SIGNAL_COLS = ["mode", "strategy", "pool_id", "token", "pool_init_block", "signa
 
 
 # Колонки, добавленные после первой версии схемы: ALTER TABLE ADD COLUMN для существующих журналов (данные сохраняются,
-# у старых строк NULL = «не оценивалось»). Окно liq_win_*: снятие ликвидности в блоках [B + from, B + to] включительно.
+# у старых строк NULL = «не оценивалось»; в runs старая колонка gap_truncated_blocks остаётся пустой).
+# Окно liq_win_*: снятие ликвидности в блоках [B + from, B + to] включительно.
 ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "runs": {"gaps_skipped": "INTEGER", "gap_skipped_blocks": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER"},
+    "heartbeat": {"gaps_skipped": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER"},
     "shadow": {"liq_win_from_block": "INTEGER", "liq_win_to_block": "INTEGER", "liq_win_removed": "INTEGER",
                "liq_win_block": "INTEGER", "liq_win_after_entry_ms": "REAL"},
 }
 
-SHADOW_TABLES = ("runs", "shadow", "shadow_exits", "heartbeat")
+SHADOW_TABLES = ("runs", "shadow", "shadow_exits", "heartbeat", "feed_events")
 
 
 class Journal:

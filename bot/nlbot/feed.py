@@ -3,7 +3,11 @@
 LiveFeed — WebSocket (eth_subscribe newHeads + logs) с переподключением (пауза удваивается от reconnect_min_s до
 reconnect_max_s). Пока WS недоступен, работает запасной HTTP-опрос (eth_blockNumber, eth_getLogs, заголовок головы).
 WS считается мёртвым, если нет сообщений head_stale_s секунд. Пропуск блоков (обрыв, скачок головы) дозаполняется
-eth_getLogs по HTTP с блока курсора включительно; дубликаты (блок, logIndex) отбрасываются.
+eth_getLogs по HTTP с блока курсора включительно порциями getlogs_chunk_blocks (частоту запросов держит RpcClient), дубликаты
+(блок, logIndex) отбрасываются. Дозаполненные логи идут в канале "gap" (запоздалые: shadow не смешивает их с живыми).
+Пропуск длиннее max_gap_blocks (процесс стоял) не дочитывается: он пропускается целиком, событие gap_skipped с from/to блоком
+уходит в журнал через note. Очередь WS длиннее ws_backlog_msgs сбрасывается с переподключением (тот же путь пропуска).
+Неудавшийся eth_getLogs не роняет поток: событие rpc_error в журнал, следующая порция.
 HistoricalFeed — логи диапазона блоков по HTTP (реплей живого режима на истории), без заголовков.
 """
 
@@ -12,12 +16,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any
 
-from .chain import RpcClient, get_logs
+from .chain import RpcClient, RpcError, RpcFailure, get_logs
 from .config import ShadowCfg
 from .wsrpc import WsMsg, WsSubscriber
 
@@ -43,7 +47,8 @@ class FeedStats:
     ws_drops: int = 0
     gaps: int = 0
     gap_blocks: int = 0
-    gap_truncated_blocks: int = 0
+    gaps_skipped: int = 0
+    gap_skipped_blocks: int = 0
     http_heads: int = 0
     channel: str = "none"
 
@@ -53,8 +58,10 @@ def _now_ms() -> float:
 
 
 class LiveFeed:
-    def __init__(self, sh: ShadowCfg, user_agent: str, rpc: RpcClient, filters: dict[str, dict[str, Any]], stop: threading.Event) -> None:
-        self.sh, self.ua, self.rpc, self.filters, self.stop = sh, user_agent, rpc, filters, stop
+    def __init__(self, sh: ShadowCfg, user_agent: str, rpc: RpcClient, filters: dict[str, dict[str, Any]], stop: threading.Event,
+                 note: Callable[..., None]) -> None:
+        """note(kind, block_from=, block_to=, detail=) — запись события канала в журнал (gap_skipped, rpc_error)."""
+        self.sh, self.ua, self.rpc, self.filters, self.stop, self.note = sh, user_agent, rpc, filters, stop, note
         self.stats = FeedStats()
         self.cursor: int | None = None  # последний блок, логи которого начали выдаваться
         self._seen: dict[int, set[int]] = {}
@@ -63,7 +70,7 @@ class LiveFeed:
         backoff = self.sh.reconnect_min_s
         while not self.stop.is_set():
             q: Queue[WsMsg] = Queue()
-            ws = WsSubscriber(self.sh.ws_url, self.ua, self.sh.connect_timeout_s, q)
+            ws = WsSubscriber(self.sh.ws_url, self.ua, self.sh.connect_timeout_s, q, self.sh.ws_backlog_msgs)
             try:
                 ws.open({"heads": ["newHeads"], **{n: ["logs", f] for n, f in self.filters.items()}})
             except Exception as e:  # noqa: BLE001  любая ошибка подключения -> HTTP на время паузы
@@ -89,6 +96,9 @@ class LiveFeed:
                 m = q.get(timeout=self.sh.head_stale_s)
             except Empty:
                 log.warning("ws: no messages for %.1f s, reconnect", self.sh.head_stale_s)
+                return
+            if q.qsize() > self.sh.ws_backlog_msgs:
+                log.warning("ws backlog %d messages (process was stalled): queue dropped, reconnect, gap will be re-read", q.qsize())
                 return
             if m.kind == "closed":
                 log.warning("ws closed: %s", m.data.get("reason"))
@@ -119,25 +129,38 @@ class LiveFeed:
             yield from self._fill(self.cursor, block - 1)
         self.cursor = max(self.cursor, block)
 
-    def _fill(self, lo: int, hi: int) -> Iterator[FeedItem]:
-        if hi - lo + 1 > self.sh.max_gap_blocks:
-            self.stats.gap_truncated_blocks += hi - lo + 1 - self.sh.max_gap_blocks
-            lo = hi - self.sh.max_gap_blocks + 1
-        self.stats.gaps += 1
-        self.stats.gap_blocks += hi - lo + 1
-        log.info("gap fill blocks %d..%d", lo, hi)
-        yield from self._fetch(lo, hi, "gap")
+    def _fill(self, lo: int, hi: int, channel: str = "gap") -> Iterator[FeedItem]:
+        n = hi - lo + 1
+        if n > self.sh.max_gap_blocks:
+            self.stats.gaps_skipped += 1
+            self.stats.gap_skipped_blocks += n
+            log.warning("gap %d..%d (%d blocks) is longer than max_gap_blocks %d: skipped", lo, hi, n, self.sh.max_gap_blocks)
+            self.note("gap_skipped", block_from=lo, block_to=hi, detail=f"{n} blocks > max_gap_blocks {self.sh.max_gap_blocks}")
+            return
+        if channel == "gap":
+            self.stats.gaps += 1
+            self.stats.gap_blocks += n
+            log.info("gap fill blocks %d..%d", lo, hi)
+        yield from self._fetch(lo, hi, channel)
 
     def _fetch(self, lo: int, hi: int, channel: str) -> Iterator[FeedItem]:
-        try:
-            logs = [lg for f in self.filters.values() for lg in get_logs(self.rpc, f, lo, hi, self.sh.getlogs_chunk_blocks)]
-        except Exception as e:  # noqa: BLE001  пропуск пишется в лог, работа продолжается
-            log.error("eth_getLogs %d..%d failed: %s", lo, hi, e)
-            return
-        now = _now_ms()
-        for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16))):
-            if not lg.get("removed") and self._fresh(lg):
-                yield FeedItem("log", now, lg, channel)
+        """Логи [lo, hi] порциями getlogs_chunk_blocks; порция, которая не удалась, пишется как rpc_error и пропускается."""
+        step = self.sh.getlogs_chunk_blocks
+        for a in range(lo, hi + 1, step):
+            if self.stop.is_set():
+                return
+            b = min(hi, a + step - 1)
+            logs: list[dict[str, Any]] = []
+            for f in self.filters.values():
+                try:
+                    logs += get_logs(self.rpc, f, a, b, step)
+                except (RpcFailure, RpcError) as e:
+                    log.warning("eth_getLogs %d..%d failed: %s", a, b, e)
+                    self.note("rpc_error", block_from=a, block_to=b, detail=f"eth_getLogs: {e}"[:300])
+            now = _now_ms()
+            for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16))):
+                if not lg.get("removed") and self._fresh(lg):
+                    yield FeedItem("log", now, lg, channel)
 
     def _http_for(self, seconds: float) -> Iterator[FeedItem]:
         self.stats.channel = "http"
@@ -150,7 +173,7 @@ class LiveFeed:
                 if head <= self.cursor:
                     self.stop.wait(self.sh.http_poll_s)
                     continue
-                yield from self._fetch(self.cursor + 1, min(head, self.cursor + self.sh.max_gap_blocks), "http")
+                yield from self._fill(self.cursor + 1, head, "http" if head - self.cursor <= self.sh.late_gap_blocks else "gap")
                 hdr = self.rpc.call("eth_getBlockByNumber", [hex(head), False])
                 self.cursor = head
                 self.stats.http_heads += 1

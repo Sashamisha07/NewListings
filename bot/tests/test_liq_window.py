@@ -57,7 +57,7 @@ def test_waits_for_farthest_variant_and_releases_position_at_x(cfg: Config, tmp_
     w = window(cfg)
     assert w.last_block == S + 60 and max(cfg.shadow.exit_variants_s) == 12.0  # 12 с = 60 блоков от сигнала
     j, risk, stub = Journal(tmp_path / "j.sqlite"), RiskManager(cfg.risk, enforce=False), Stub()
-    q = EvalQueue(cfg, j, risk, stub)  # type: ignore[arg-type]
+    q = EvalQueue(cfg, j, risk, stub, lambda *a, **k: None)  # type: ignore[arg-type]
     sid = j.signal(mode="shadow", pool_id="0xaa")
     row = j.insert("shadow", pool_id="0xaa", status="pending")
     risk.on_open(sid, 10.0)

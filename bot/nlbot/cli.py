@@ -9,12 +9,12 @@ import signal
 import sys
 import threading
 from dataclasses import replace
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .chain import LiveAuthorization, RpcClient
 from .config import REPO_ROOT, Config, load_config
 from .journal import Journal
+from .logsetup import setup_logging
 from .report import report
 from .risk import clear_kill, write_kill
 
@@ -41,12 +41,9 @@ def cmd_replay(cfg: Config, a: argparse.Namespace) -> int:
 def cmd_shadow(cfg: Config, a: argparse.Namespace) -> int:
     """Shadow: живая сеть или исторический диапазон; SIGINT/SIGTERM — мягкая остановка с записью итогов запуска."""
     from .shadow import Shadow
+    from .shadow_synth import load_pool
 
     sh = cfg.shadow
-    sh.log_file.parent.mkdir(parents=True, exist_ok=True)
-    fh = RotatingFileHandler(sh.log_file, maxBytes=sh.log_max_bytes, backupCount=sh.log_backups, encoding="utf-8")
-    fh.setFormatter(logging.Formatter(LOG_FORMAT))
-    logging.getLogger().addHandler(fh)
     stop = threading.Event()
     for s in (signal.SIGINT, signal.SIGTERM):
         signal.signal(s, lambda *_: stop.set())
@@ -58,7 +55,7 @@ def cmd_shadow(cfg: Config, a: argparse.Namespace) -> int:
         synth = None
         if a.synthetic:
             pid, blk = a.synthetic.split(":")
-            synth = sd.load_pool(pid, int(blk))
+            synth = load_pool(sd, pid, int(blk))
         sd.run_live(a.seconds, synth, a.synthetic_every_s)
     out = sh.report_path
     out.write_text(report(j, "shadow"), encoding="utf-8")
@@ -156,10 +153,16 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--clear", action="store_true", help="снять kill-файл")
     k.add_argument("--reason", default=None)
     a = p.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format=LOG_FORMAT)
     cfg = load_config(a.config)
+    listener = setup_logging(logging.DEBUG if a.verbose else logging.INFO, LOG_FORMAT, cfg.shadow, to_file=a.cmd == "shadow")
     handlers = {"replay": cmd_replay, "shadow": cmd_shadow, "live": cmd_live, "report": cmd_report, "kill": cmd_kill}
-    return handlers[a.cmd](cfg, a)
+    try:
+        return handlers[a.cmd](cfg, a)
+    except Exception:
+        logging.getLogger(__name__).critical("fatal error", exc_info=True)  # traceback попадает и в файл лога
+        raise
+    finally:
+        listener.stop()
 
 
 if __name__ == "__main__":

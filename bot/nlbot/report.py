@@ -64,7 +64,7 @@ def latency_table(rows: Sequence[dict[str, Any]], source: str) -> list[str]:
     st = [stages(r) for r in rows]
     out = [f"Задержка, мс — {source} ({len(rows)} сигналов):", "", "| стадия | n | медиана | p90 | max |", "|---|---|---|---|---|"]
     for name, _a, _b in STAGES:
-        if source == "historical" and name in BLOCK_STAGES:
+        if source in ("historical", "late") and name in BLOCK_STAGES:
             continue
         s = summary([v for x in st if (v := x[name]) is not None])
         out.append(f"| {name} | 0 | — | — | — |" if s is None else
@@ -113,13 +113,15 @@ def shadow_section(j: Journal) -> list[str]:
     runs, rows, hb = j.all_rows("runs"), j.all_rows("shadow"), j.all_rows("heartbeat")
     ev = [e for e in j.rows("risk_events", "shadow")]
     out = ["## Shadow", "", "| run | источник | старт UTC | длит., мин | причина остановки | заголовков | WS подключений / обрывов | "
-           "пропусков (блоков) | HTTP-голов | SNTP смещение, мс |", "|---|---|---|---|---|---|---|---|---|---|"]
+           "дозаполнений (блоков) | gap_skipped (блоков) | rpc_error | HTTP-голов | SNTP смещение, мс |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in runs:
         dur = (r["stopped_ts"] - r["started_ts"]) / 60 if r["stopped_ts"] else None
         rng = f" {r['from_block']}..{r['to_block']}" if r["from_block"] else ""
         out.append(f"| {r['id']} | {r['source']}{rng} | {_utc(r['started_ts'])} | {'—' if dur is None else f'{dur:.1f}'} | "
                    f"{r['stop_reason'] or 'не завершён'} | {r['heads'] or 0} | {r['ws_connects'] or 0} / {r['ws_drops'] or 0} | "
-                   f"{r['gaps'] or 0} ({r['gap_blocks'] or 0}) | {r['http_heads'] or 0} | {_fmt(r['sntp_offset_ms'], 1)} |")
+                   f"{r['gaps'] or 0} ({r['gap_blocks'] or 0}) | {r['gaps_skipped'] or 0} ({r['gap_skipped_blocks'] or 0}) | "
+                   f"{r['rpc_errors'] or 0} | {r['http_heads'] or 0} | {_fmt(r['sntp_offset_ms'], 1)} |")
     d_n = sum(h["d_n"] or 0 for h in hb)
     mins = [h["d_min"] for h in hb if h["d_min"] is not None]
     p50s = [h["d_p50"] for h in hb if h["d_p50"] is not None]
@@ -134,12 +136,13 @@ def shadow_section(j: Journal) -> list[str]:
                 f"{max(h['rss_mb'] for h in hb if h['rss_mb']):.0f} МБ ({len(hb)} отметок)."]
     by_src = Counter(r["source"] for r in rows)
     out += ["", "Сигналы: " + (", ".join(f"{k} {n}" for k, n in sorted(by_src.items())) or "нет")
-            + "; статусы: " + ", ".join(f"{k} {n}" for k, n in sorted(Counter(r["status"] for r in rows).items())), ""]
-    for src in ("live", "synthetic", "historical"):
+            + "; late — найдены при дозаполнении пропуска (запоздалые); статусы: "
+            + ", ".join(f"{k} {n}" for k, n in sorted(Counter(r["status"] for r in rows).items())), ""]
+    for src in ("live", "late", "synthetic", "historical"):
         sr = [r for r in rows if r["source"] == src]
         if sr:
             out += latency_table(sr, src)
-    for src in ("live", "historical"):
+    for src in ("live", "late", "historical"):
         done = [r for r in rows if r["source"] == src and r["status"] == "done"]
         if not done:
             continue
@@ -157,7 +160,11 @@ def shadow_section(j: Journal) -> list[str]:
                        f"{_ms(s['recv_to_ready'])} | {_ms(s['block_to_ready']) if src == 'live' else '—'} | {_fmt(r['hyp_net_usd'], 3)} | "
                        f"{_fmt(r['sim_usd'], 3)} | {r['liq_removed_block'] or ''} | {r['risk_reason']} | {r['stops'] or ''} |")
         out.append("")
-    out += exits_section(exit_rows(j, 0.0))
+    out += exits_section([r for r in exit_rows(j, 0.0) if r["source"] != "late"])  # запоздалые не смешиваются с живыми
+    fe = j.all_rows("feed_events")
+    if fe:
+        out += ["", "События канала (таблица feed_events): " + "; ".join(f"{k} x{n}" for k, n in Counter(e["kind"] for e in fe).items()), ""]
+        out += [f"- {_utc(e['ts'])} {e['kind']} блоки {e['block_from']}..{e['block_to']} tx {e['tx'] or '—'}: {e['detail']}" for e in fe[-20:]]
     if ev:
         out.append("События risk (shadow): " + "; ".join(f"{k} x{n}" for k, n in Counter(f"{e['kind']}:{e['reason']}" for e in ev).items()))
     return out

@@ -9,10 +9,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
+from .chain import RpcError, RpcFailure
 from .config import Config
 from .hypo import Evaluator, Window
 from .journal import Journal
@@ -34,8 +36,9 @@ class Pending:
 
 
 class EvalQueue:
-    def __init__(self, cfg: Config, journal: Journal, risk: RiskManager, evaluator: Evaluator) -> None:
-        self.cfg, self.j, self.risk, self.eval = cfg, journal, risk, evaluator
+    def __init__(self, cfg: Config, journal: Journal, risk: RiskManager, evaluator: Evaluator, note: Callable[..., None]) -> None:
+        """note(kind, detail=) — запись события (rpc_error) в журнал и счётчик heartbeat."""
+        self.cfg, self.j, self.risk, self.eval, self.note = cfg, journal, risk, evaluator, note
         self.workers = ThreadPoolExecutor(1, thread_name_prefix="eval")
         self.pending: list[Pending] = []
 
@@ -74,7 +77,10 @@ class EvalQueue:
             res = p.future.result(timeout=120 if wait else 0)
         except Exception as e:  # noqa: BLE001  ошибка оценки одной строки не останавливает shadow
             log.error("evaluation of row %d failed: %s", p.row_id, e)
-            self.j.update("shadow", p.row_id, status="error", error=str(e)[:300])
+            rpc = isinstance(e, (RpcFailure, RpcError))  # временный сбой RPC: строка получает статус rpc_error, не error
+            self.j.update("shadow", p.row_id, status="rpc_error" if rpc else "error", error=str(e)[:300])
+            if rpc:
+                self.note("rpc_error", detail=f"evaluation of shadow row {p.row_id}: {e}"[:300])
             if p.entered:
                 self.risk.release_position(p.signal_id)
             return

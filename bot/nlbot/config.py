@@ -122,6 +122,7 @@ class ShadowCfg:
     http_poll_s: float
     getlogs_chunk_blocks: int
     max_gap_blocks: int
+    late_gap_blocks: int
     funding_refresh_s: float
     funding_ondemand_min_s: float
     pending_init_max_blocks: int
@@ -139,6 +140,19 @@ class ShadowCfg:
     exit_variants_s: tuple[float, ...]
     liq_window_from_s: float
     liq_window_to_s: float
+    rpc_timeout_s: float
+    rpc_retries: int
+    rpc_min_interval_s: float
+    rpc_backoff_base_s: float
+    rpc_backoff_max_s: float
+    rpc_backoff_jitter: float
+    rpc_retry_after_max_s: float
+    ws_backlog_msgs: int
+    console_queue_size: int
+    watchdog_check_s: float
+    watchdog_warn_s: float
+    watchdog_kill_s: float
+    watchdog_exit_code: int
 
 
 @dataclass(frozen=True)

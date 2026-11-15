@@ -21,6 +21,8 @@ from nlbot.strategy import load_strategy
 
 from .test_detector import CREATOR, funding, init, mint, swap
 
+NOTE = lambda *a, **k: None  # noqa: E731
+
 
 def operator_pool(cfg: Config) -> OperatorPool:
     det = Detector(load_strategy(cfg))
@@ -85,7 +87,7 @@ def test_feed_gap_fill_and_dedupe(cfg: Config) -> None:
         return [rpc_log(b, 1) for b in range(lo, hi + 1)]
 
     rpc = FakeRpc(h)
-    feed = LiveFeed(cfg.shadow, "ua", rpc, {"x": {"address": "0x1"}}, threading.Event())  # type: ignore[arg-type]
+    feed = LiveFeed(cfg.shadow, "ua", rpc, {"x": {"address": "0x1"}}, threading.Event(), NOTE)  # type: ignore[arg-type]
     assert list(feed._advance(100)) == [] and feed.cursor == 100
     assert list(feed._advance(101)) == []  # следующий блок — без пропуска
     got = list(feed._advance(105))  # пропуск: дозаполнение с курсора 101 по 104
@@ -118,7 +120,7 @@ def test_feed_ws_loop_ends_on_close_or_silence(cfg: Config) -> None:
 
     from nlbot.wsrpc import WsMsg
 
-    feed = LiveFeed(replace(cfg.shadow, head_stale_s=0.05), "ua", FakeRpc(lambda m, p: []), {}, threading.Event())  # type: ignore[arg-type]
+    feed = LiveFeed(replace(cfg.shadow, head_stale_s=0.05), "ua", FakeRpc(lambda m, p: []), {}, threading.Event(), NOTE)  # type: ignore[arg-type]
     q: Queue[WsMsg] = Queue()
     q.put(WsMsg("heads", 1.0, {"number": hex(7), "timestamp": "0x1"}))
     q.put(WsMsg("liq", 2.0, {**rpc_log(7, 3), "removed": True}))

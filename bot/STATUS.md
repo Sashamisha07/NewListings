@@ -58,12 +58,25 @@
 - Журнал shadow: на каждый сигнал — снималась ли ликвидность в блоках B + 30 … B + 50 включительно (6–10 с после
   входа; границы `shadow.liq_window_from_s`/`liq_window_to_s`), блок и мс после блока входа (`liq_win_*`). В
   `nlbot report` и `--exits-csv`. Старый журнал дополняется колонками при открытии (миграция `ALTER TABLE`).
-- Модули разделены: `shadow.py` (270 строк) + `shadow_eval.py`, `replay.py` + `replay_output.py`; все ≤ 300 строк.
+- Модули разделены: `shadow.py` + `shadow_eval.py`, `replay.py` + `replay_output.py`; все ≤ 300 строк.
 - Replay этапа 1 (33 пула, выход S + 40): вход S + 4 (основной) +$51,05 против sim +$50,96; для сравнения S + 15 (3,0 с,
   не соответствует замеру shadow) +$40,20 против +$40,13.
 - Критерии перехода к live (владелец): нет снятий ликвидности до нашего выхода и медиана не ниже нуля; live запускает
   только владелец, ключ — в переменной окружения на VPS. Стоп «снятие до выхода → halt» проверен тестом
   (`test_risk.py::test_liquidity_removed_halts_immediately`). `bot/README.md`, «Критерии перехода к live».
+
+## Устойчивость shadow (после остановки 15 ч на Windows Server)
+
+- Причины: консоль в режиме QuickEdit заблокировала синхронную запись лога, потом пачка накопленных логов дала всплеск
+  запросов и HTTP 429 от PublicNode уронил процесс; RSS на Windows был 0.
+- Сделано: общий ограничитель и экспоненциальный бэкофф с джиттером и Retry-After (`throttle.py`, `RpcFailure` вместо
+  падения), событие `rpc_error` в `feed_events` вместо падения; пропуск длиннее `max_gap_blocks` пропускается целиком
+  (`gap_skipped`), короткий дочитывается порциями, найденные сигналы — `late`; сброс очереди WS при простое процесса;
+  сторож heartbeat (`watchdog.py`, предупреждение 300 с, выход с кодом 3 через 900 с); консоль через очередь
+  (`logsetup.py`); RSS через psutil (`sysinfo.py`). Параметры — `[shadow]` (`rpc_*`, `ws_backlog_msgs`, `late_gap_blocks`,
+  `watchdog_*`, `console_queue_size`). Windows: `bot/README.md`, «Запуск на Windows Server». Тесты — `tests/test_resilience.py`.
+- Проверка: `nlbot shadow --seconds 120` на живой сети — heartbeat раз в минуту, rss 135 МБ, `rpc_error` 0.
+- Модули: `shadow.py` разделён (`shadow_synth.py`), все ≤ 300 строк.
 
 ## Открыто
 

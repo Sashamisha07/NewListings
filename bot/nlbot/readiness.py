@@ -9,13 +9,16 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 
-from .chain import ChainState, RpcClient, RpcError
+from .chain import ChainState, RpcClient, RpcError, RpcFailure
 from .config import Config
 from .executor import DryBackend, Executor, Wallet
 from .model import OperatorPool
+
+log = logging.getLogger(__name__)
 
 
 def now_ms() -> float:
@@ -56,7 +59,11 @@ class ReadyProbe:
         """Все стадии подряд от текущего момента; block — состояние для eth_call (live: latest, реплей: блок сигнала)."""
         ex = Executor(self.cfg, Wallet.ephemeral(), DryBackend(self.rpc), self.state)
         ex.set_nonce(0)
-        q = ex.buy_quote(pool, stake_wei, block)
+        try:
+            q = ex.buy_quote(pool, stake_wei, block)
+        except RpcFailure as e:  # котировка недоступна: сигнал не теряется, стадии идут дальше с quote_out = NULL
+            log.warning("quote failed (%s): continue without quote", e)
+            q = None
         t_q = now_ms()
         min_out = ex.min_out(q) if q is not None else 0
         gas, status = self._estimate(ex, pool, stake_wei, min_out, now_ts, block)

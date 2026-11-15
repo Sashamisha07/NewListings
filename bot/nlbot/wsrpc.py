@@ -1,7 +1,8 @@
 """WebSocket JSON-RPC: подписки eth_subscribe, чтение в отдельном потоке, сообщения в очередь с моментом получения.
 
 Только чтение: отправляются лишь eth_subscribe. Момент получения (time.time() в мс) снимается сразу после recv(),
-до разбора JSON. Обрыв, ошибка или закрытие сокета кладут в очередь сообщение kind="closed".
+до разбора JSON. Обрыв, ошибка или закрытие сокета кладут в очередь сообщение kind="closed". Если потребитель стоит и в очереди
+больше max_queue сообщений, поток закрывает сокет (kind="closed", причина backlog): память не растёт, пропуск дочитывается по HTTP.
 """
 
 from __future__ import annotations
@@ -28,8 +29,8 @@ class WsMsg:
 
 
 class WsSubscriber:
-    def __init__(self, url: str, user_agent: str, timeout_s: float, out: Queue[WsMsg]) -> None:
-        self.url, self.ua, self.timeout, self.out = url, user_agent, timeout_s, out
+    def __init__(self, url: str, user_agent: str, timeout_s: float, out: Queue[WsMsg], max_queue: int) -> None:
+        self.url, self.ua, self.timeout, self.out, self.max_queue = url, user_agent, timeout_s, out, max_queue
         self._ws: ClientConnection | None = None
         self._subs: dict[str, str] = {}  # id подписки -> имя
         self._thread: threading.Thread | None = None
@@ -61,6 +62,9 @@ class WsSubscriber:
         try:
             for raw in ws:
                 now = time.time() * 1000.0
+                if self.out.qsize() > self.max_queue:
+                    reason = f"backlog: {self.out.qsize()} messages unread"
+                    break
                 m = json.loads(raw)
                 p = m.get("params")
                 if isinstance(p, dict) and p.get("subscription") in self._subs:

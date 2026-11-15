@@ -12,7 +12,7 @@
 |---|---|
 | `config.py` | Загрузка TOML. Одна сеть и одна ферма — один файл `bot/configs/*.toml`. Там все адреса, топики, параметры, пути. |
 | `model.py` | Нормализованные события сети (`PoolInitialized`, `LiquidityModified`, `Swapped`, `FundingTx`) и решения (`OperatorPool`, `Signal`). |
-| `chain.py` | JSON-RPC клиент с ретраями и User-Agent. Запрет отправки транзакций не на 127.0.0.1 без `LiveAuthorization`. Декодер логов v4, `eth_getLogs` кусками. Чтение StateView, Quoter (на любом блоке), баланса, decimals, GasPriceOracle, курса ETH/USD из референсного пула. |
+| `chain.py` | JSON-RPC клиент с User-Agent, общим ограничителем частоты и повторами 429/5xx/таймаутов (`throttle.py`: экспоненциальная пауза, джиттер, Retry-After); после последней попытки `RpcFailure` (временная ошибка, вызывающий не падает). Запрет отправки транзакций не на 127.0.0.1 без `LiveAuthorization`. Декодер логов v4, `eth_getLogs` кусками. Чтение StateView, Quoter (на любом блоке), баланса, decimals, GasPriceOracle, курса ETH/USD из референсного пула. |
 | `history.py` | HyperSync (JSON API, троттлинг, кэш в `var/cache`): выплаты оператора, события окна блоков, транзакции пула для переигрывания. Используется в replay и для начального реестра выплат в shadow/live. |
 | `detector.py` | Поток событий в хронологии → пулы оператора → сигналы. Не зависит от фермы: правила берёт у стратегии. |
 | `strategy/base.py` | Интерфейс `Strategy`: финансирование создателей, классификация пула, сигнал, удержание. |
@@ -25,18 +25,22 @@
 | `replay.py` | Режим replay, расчёт: отбор пулов, детектор по окнам, план блоков (вход S + `entry_delay_target_s`, выход `risk.exit_block`), параллельные форки, sim. |
 | `replay_output.py` | Режим replay, результат: risk по хронологии («что сработало бы»), запись сигналов и сделок в журнал, строки и CSV в `data/bot/`. |
 | `risk.py` | Лимиты, стопы, kill switch; правило выхода (`exit_block`, `entry_vs_exit`). Чистая логика без сети. |
-| `journal.py` | SQLite: сигналы, сделки, события риска; для shadow — `runs`, `shadow` (моменты стадий и гипотетический результат, колонки окна `liq_win_*`), `shadow_exits` (варианты выхода), `heartbeat`. Миграция: недостающие колонки добавляются `ALTER TABLE` при открытии, данные сохраняются. |
+| `journal.py` | SQLite: сигналы, сделки, события риска; для shadow — `runs`, `shadow` (моменты стадий и гипотетический результат, колонки окна `liq_win_*`), `shadow_exits` (варианты выхода), `heartbeat`, `feed_events` (rpc_error, gap_skipped, funding_error). Миграция: недостающие колонки добавляются `ALTER TABLE` при открытии, данные сохраняются. |
 | `report.py` | Отчёт по журналу в markdown: сделки replay/live; shadow — задержка по стадиям (медиана/p90/max), результат Quoter и sim, снятие ликвидности (в том числе в окне 6–10 с после входа), стопы, сводка вариантов выхода; CSV вариантов (`--exits-csv`). |
-| `wsrpc.py` | WebSocket JSON-RPC: `eth_subscribe`, поток чтения, момент получения каждого сообщения. |
-| `feed.py` | Поток shadow: WS newHeads + logs, переподключение, запасной HTTP-опрос, дозаполнение пропусков, дедупликация; исторический поток по диапазону блоков. |
+| `wsrpc.py` | WebSocket JSON-RPC: `eth_subscribe`, поток чтения, момент получения каждого сообщения; очередь длиннее `ws_backlog_msgs` закрывает сокет. |
+| `throttle.py` | Ограничитель частоты HTTP RPC и расчёт паузы бэкоффа (часы, сон и random подставляются в тестах). |
+| `watchdog.py` | Сторож heartbeat: поток; нет heartbeat `watchdog_warn_s` — WARNING, `watchdog_kill_s` — выход с ненулевым кодом (перезапуск Планировщиком/systemd). |
+| `logsetup.py` | Лог shadow: файл напрямую (ротация), консоль через `QueueHandler`/`QueueListener` с переполнением без блокировки. |
+| `sysinfo.py` | RSS процесса через psutil (Linux и Windows). |
+| `feed.py` | Поток shadow: WS newHeads + logs, переподключение, запасной HTTP-опрос, дозаполнение пропусков порциями (канал `gap` — запоздалые сигналы), пропуск длиннее `max_gap_blocks` — событие `gap_skipped`, дедупликация; исторический поток по диапазону блоков. |
 | `latency.py` | Стадии задержки по моментам, перцентили, блок гипотетического входа. Чистая логика. |
 | `clock.py` | SNTP-сверка часов и выборка «получено − timestampMs» по заголовкам. |
 | `readiness.py` | «Готово к отправке»: Quoter, calldata, `eth_estimateGas` (state override баланса), подпись эфемерным ключом. Без отправки. |
 | `hypo.py` | Гипотетический результат по реальным блокам после выхода: Quoter без нашего влияния, sim с нашим влиянием, снятие ликвидности в [B, X) и в окне `liq_win`, L на входе и выходе; основной выход и варианты `exit_variants_s` за один проход. |
-| `shadow.py` | Режим shadow: feed → детектор → risk (без принуждения) → readiness → журнал (строка сигнала, блоки B, X, окно liq_win); heartbeat, синтетика, kill switch, мягкая остановка; исторический реплей. |
+| `shadow.py` | Режим shadow: feed → детектор → risk (без принуждения) → readiness → журнал (строка сигнала, блоки B, X, окно liq_win); heartbeat, kill switch, мягкая остановка; временные ошибки RPC → событие `rpc_error` в `feed_events`, цикл не падает; сигналы канала `gap` — `source = late`; исторический реплей. Синтетика и `load_pool` — `shadow_synth.py`. |
 | `shadow_eval.py` | Очередь оценок shadow: ждёт самый дальний нужный блок (max X, X_v, конец окна liq_win) + 2, оценка в одном фоновом потоке (`hypo.Evaluator`), запись в журнал и в risk; освобождает «одну позицию» по основному X, не по дальнему варианту. |
 | `runner.py` | Live: опрос новых блоков через RPC (`eth_getLogs` и полные блоки для выплат), детектор, risk, сделки. |
-| `cli.py` | `nlbot replay | shadow | live | report | kill`; для shadow — ротация лога и обработка SIGINT/SIGTERM. |
+| `cli.py` | `nlbot replay | shadow | live | report | kill`; для shadow — лог (`logsetup`) и обработка SIGINT/SIGTERM; traceback фатальной ошибки пишется в файл лога. |
 
 ## Поток данных
 

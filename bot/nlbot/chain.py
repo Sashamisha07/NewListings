@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -19,11 +18,13 @@ from eth_utils.crypto import keccak
 
 from .config import Config
 from .model import FundingTx, LiquidityModified, PoolInitialized, PoolKey, Pos, Swapped, TxRef
+from .throttle import Throttle, parse_retry_after
 
 log = logging.getLogger(__name__)
 
 SEND_METHODS = {"eth_sendRawTransaction", "eth_sendTransaction"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+RETRY_STATUS = {403, 429}  # плюс все 5xx
 
 
 class RpcError(Exception):
@@ -54,13 +55,19 @@ def is_local(url: str) -> bool:
     return (urlparse(url).hostname or "") in LOCAL_HOSTS
 
 
+class RpcFailure(RuntimeError):
+    """Запрос не удался после всех попыток (429/5xx/таймаут/сеть): ошибка временная, вызывающий решает, что делать."""
+
+
 class RpcClient:
     def __init__(self, url: str, user_agent: str = "nlbot", retries: int = 6, timeout: float = 120.0,
-                 live: LiveAuthorization | None = None) -> None:
+                 live: LiveAuthorization | None = None, throttle: Throttle | None = None) -> None:
         self.url = url
         self.retries = retries
         self.timeout = timeout
         self.live = live
+        self.throttle = throttle or Throttle()
+        self.retried = 0  # повторные попытки за всё время (для heartbeat)
         self.s = requests.Session()
         self.s.headers.update({"Content-Type": "application/json", "User-Agent": user_agent})
 
@@ -70,19 +77,25 @@ class RpcClient:
         body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}
         last: Exception | None = None
         for attempt in range(self.retries):
+            self.throttle.wait()
+            retry_after: float | None = None
             try:
                 r = self.s.post(self.url, json=body, timeout=self.timeout)
-                if r.status_code in (403, 429, 502, 503, 504):
+                if r.status_code in RETRY_STATUS or r.status_code >= 500:
+                    retry_after = parse_retry_after(r.headers.get("Retry-After"))
                     raise requests.HTTPError(f"HTTP {r.status_code}")
                 j = r.json()
             except (requests.RequestException, ValueError) as e:
                 last = e
-                time.sleep(min(30.0, 2.0 * (attempt + 1)))
+                if attempt + 1 < self.retries:
+                    self.retried += 1
+                    d = self.throttle.backoff(attempt, retry_after)
+                    log.debug("rpc %s attempt %d failed (%s), pause %.1f s", method, attempt + 1, e, d)
                 continue
             if "error" in j:
                 raise RpcError(method, j["error"])
             return j["result"]
-        raise RuntimeError(f"rpc {method} failed after {self.retries} attempts: {last}")
+        raise RpcFailure(f"rpc {method} failed after {self.retries} attempts: {last}")
 
 
 def selector(sig: str) -> bytes:
