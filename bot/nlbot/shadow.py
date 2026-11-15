@@ -5,7 +5,8 @@
 X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, entry_after_exit) и вариантов X_v
 (shadow.exit_variants_s). Когда голова доходит до max(X, X_v, конец окна liq_win) + 2, оценка идёт в отдельном потоке
 (shadow_eval.EvalQueue), результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Позиция risk освобождается по X.
-Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS, число rpc_error. Временные ошибки RPC (RpcFailure
+Пул по шаблону от создателя не из реестра выплат и своп кластера в непринятом пуле — проверки по требованию (shadow_pools).
+Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS, rpc_error, логи потока. Временные ошибки RPC (RpcFailure
 после повторов клиента) события не роняют: запись в feed_events (rpc_error), WARNING, работа продолжается. Сторож (watchdog)
 завершает процесс с ненулевым кодом, если heartbeat не писался дольше watchdog_kill_s.
 Сигналы, найденные при дозаполнении пропуска (канал gap), — запоздалые: source = late, живой замер задержки они не портят.
@@ -20,6 +21,7 @@ import logging
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 import requests
@@ -28,15 +30,16 @@ from .chain import ChainState, LogDecoder, RpcClient, RpcError, RpcFailure, norm
 from .clock import HeadDeltas, sntp_offset
 from .config import Config
 from .detector import Detector
-from .feed import FeedItem, FeedStats, HistoricalFeed, LiveFeed
+from .feed import Feed, FeedItem, FeedStats, HistoricalFeed, LiveFeed
 from .history import History
 from .hypo import Evaluator, Window, liq_window_blocks
 from .journal import Journal
 from .latency import block_ts_ms, entry_block
-from .model import LiquidityModified, OperatorPool, PoolInitialized, Signal, TxRef
+from .model import LiquidityModified, OperatorPool, Signal, Swapped, TxRef
 from .readiness import ReadyProbe, now_ms
 from .risk import RiskManager, entry_vs_exit, exit_block
 from .shadow_eval import MODE, EvalQueue, Pending
+from .shadow_pools import CreatorChecks
 from .shadow_synth import synthetic_signal
 from .simref import SimReference
 from .strategy import load_strategy
@@ -58,20 +61,23 @@ class Shadow:
         self.events: Counter[str] = Counter()  # события канала этого запуска по видам (feed_events)
         self.state = ChainState(self.rpc, cfg)
         self.strategy = load_strategy(cfg)
-        self.detector = Detector(self.strategy, strict=False)
+        self.detector = Detector(self.strategy, strict=False, keep_unfunded_blocks=sh.creator_check_window_blocks)
         self.dec = LogDecoder(cfg)
         self.risk = RiskManager(cfg.risk, enforce=False)
         self.probe = ReadyProbe(cfg, self.rpc, self.state)
         self.queue = EvalQueue(cfg, journal, self.risk, Evaluator(cfg, self.rpc, self.state, self._load_sim()), self.event)
         self.hist = History(cfg)
         self.deltas = HeadDeltas()
-        self.run_id = 0
+        self.run_id = self.start_block = 0
+        self.log_counts: Counter[str] = Counter()  # логи потока по видам (liq: Initialize/ModifyLiquidity, swap)
         self.head = self.heads = 0
         self.base_fee = 0
         self.funded_to = 0
         self._eth_usd: tuple[float, float] = (0.0, 0.0)  # (момент, курс)
         self._t_funding = self._t_heartbeat = self._t_synth = 0.0
+        self.clock: Callable[[], float] = time.time  # таймеры реестра выплат и heartbeat (реплей live-пути: модельное время)
         self.synthetic: tuple[OperatorPool, float] | None = None
+        self.checks = CreatorChecks(self)
         t, pm = cfg.topics, cfg.contracts.pool_manager
         routers = ["0x" + "0" * 24 + r[2:] for r in self.strategy.signal_routers()]
         self.filters: dict[str, dict[str, Any]] = {"liq": {"address": pm, "topics": [[t.initialize, t.modify_liquidity]]},
@@ -91,6 +97,7 @@ class Shadow:
         if self.cfg.risk.kill_file.exists():
             raise SystemExit(f"kill-файл {self.cfg.risk.kill_file} существует: shadow не запускается (nlbot kill --clear)")
         off = sntp_offset(self.sh.sntp_server)
+        self.start_block = int(extra.get("head_start") or 0)
         self.run_id = self.j.insert("runs", mode=MODE, source=source, started_ts=time.time(), ws_url=self.sh.ws_url,
                                     http_url=self.sh.http_url, sntp_offset_ms=off[0] if off else None,
                                     sntp_rtt_ms=off[1] if off else None, **extra)
@@ -109,12 +116,14 @@ class Shadow:
             if to_block >= lo:
                 self.detector.preload_funding(self.hist.funding(self.strategy.funding_contracts(), lo, to_block + 1, cache))
                 self.funded_to = to_block + 1
+                for pid in self.detector.expire_unfunded(self.funded_to, 0):
+                    log.info("template pool %s: creator not funded before Initialize, rejected", pid)
         except (requests.RequestException, RuntimeError) as e:
             if not tolerant:
                 raise
             log.warning("funding refresh failed (%s): retry in %.0f s", e, self.sh.funding_refresh_s)
             self.event("funding_error", block_to=to_block, detail=str(e)[:300])
-        self._t_funding = time.time()
+        self._t_funding = self.clock()
 
     def _finish(self, reason: str, stats: FeedStats) -> None:
         self.queue.finish()
@@ -123,7 +132,7 @@ class Shadow:
                       signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order, ws_connects=stats.ws_connects,
                       ws_failures=stats.ws_failures, ws_drops=stats.ws_drops, gaps=stats.gaps, gap_blocks=stats.gap_blocks,
                       gaps_skipped=stats.gaps_skipped, gap_skipped_blocks=stats.gap_skipped_blocks, rpc_errors=self.events["rpc_error"],
-                      rpc_retries=self.rpc.retried, http_heads=stats.http_heads)
+                      rpc_retries=self.rpc.retried, http_heads=stats.http_heads, **self.checks.counts(stats))
         log.info("shadow stop (%s): heads %d, head %d, operator pools %d, signals %d", reason, self.heads, self.head,
                  st.pools_accepted, st.signals)
 
@@ -133,11 +142,18 @@ class Shadow:
         self._refresh_funding(head, cache=False)
         self.synthetic = (synthetic, synthetic_every_s) if synthetic else None
         feed = LiveFeed(self.sh, self.cfg.network.rpc_user_agent, self.rpc, self.filters, self.stop, self.event)
-        t0, reason = time.time(), "stop signal"
         self.watchdog.start()
+        reason = self.loop(feed, max_seconds)
+        self.watchdog.stop()
+        self._heartbeat(feed.stats)
+        self._finish(reason, feed.stats)
+
+    def loop(self, feed: Feed, max_seconds: float | None = None) -> str:
+        """Главный цикл живого пути (run_live и реплей live-пути shadow_replay); -> причина остановки."""
+        t0 = time.time()
         for it in feed.items():
             if it.kind == "head":
-                self._on_head(it, feed)
+                self._on_head(it, feed.stats)
             else:
                 self._on_log(it)
             if max_seconds is not None and time.time() - t0 >= max_seconds:
@@ -146,13 +162,14 @@ class Shadow:
             if self.cfg.risk.kill_file.exists():
                 reason = "kill switch"
                 break
+        else:
+            reason = "stop signal" if self.stop.is_set() else "feed ended"
         self.stop.set()
-        self.watchdog.stop()
-        self._heartbeat(feed.stats)
-        self._finish(reason, feed.stats)
+        return reason
 
     def run_historical(self, lo: int, hi: int) -> None:
         self._start("historical", from_block=lo, to_block=hi, head_start=lo)
+        self.checks.gated = False  # заголовков нет: отложенная проверка не наступила бы, реестр дочитывается сразу
         self._refresh_funding(lo - 1, cache=True)
         feed = HistoricalFeed(self.rpc, self.filters, self.sh.getlogs_chunk_blocks, self.stop)
         for it in feed.items(lo, hi):
@@ -162,7 +179,7 @@ class Shadow:
         self._finish("historical range done" if not self.stop.is_set() else "stop signal", feed.stats)
 
     # ---------- события
-    def _on_head(self, it: FeedItem, feed: LiveFeed) -> None:
+    def _on_head(self, it: FeedItem, fs: FeedStats) -> None:
         n = it.block
         ts_ms, exact = block_ts_ms(it.data)
         self.head, self.heads = n, self.heads + 1
@@ -170,16 +187,17 @@ class Shadow:
         if it.recv_ms is not None and exact and it.channel == "ws":
             self.deltas.add(it.recv_ms, ts_ms)
         self.queue.on_head(n)
-        self.detector.prune(n - self.sh.pending_init_max_blocks)
-        now = time.time()
+        self.detector.prune(n - self.sh.pending_init_max_blocks, n - self.sh.creator_check_window_blocks)
+        now = self.clock()
         if now - self._t_funding >= self.sh.funding_refresh_s:
             self._refresh_funding(n, cache=False, tolerant=True)
+        self.checks.on_head(n)
         if self.synthetic and it.recv_ms is not None and now - self._t_synth >= self.synthetic[1]:
             self._t_synth = now
             synthetic_signal(self, it, ts_ms, exact)
         if now - self._t_heartbeat >= self.sh.heartbeat_s:
             self._t_heartbeat = now
-            self._heartbeat(feed.stats)
+            self._heartbeat(fs)
 
     def txref(self, h: str) -> TxRef:
         t = self.rpc.call("eth_getTransactionByHash", [h])
@@ -200,25 +218,18 @@ class Shadow:
         start = now_ms()
         n = normalize_log(it.data)
         h = str(it.data["transactionHash"]).lower()
-        need_tx = str(it.data["topics"][0]).lower() in (self.cfg.topics.initialize, self.cfg.topics.swap)
-        ev = self.dec.decode(n, self.txref(h) if need_tx else TxRef(h, "", ""))
+        t0 = str(it.data["topics"][0]).lower()
+        self.log_counts["swap" if t0 == self.cfg.topics.swap else "liq"] += 1
+        ev = self.dec.decode(n, self.txref(h) if t0 in (self.cfg.topics.initialize, self.cfg.topics.swap) else TxRef(h, "", ""))
         if ev is None:
             return
-        if isinstance(ev, LiquidityModified):
-            self._funding_on_demand(ev)
+        if isinstance(ev, Swapped):
+            self.checks.before_swap(ev)  # пул ещё не принят: создатель по требованию, Initialize не из потока — поиск
         sig = self.detector.on_event(ev)
+        if isinstance(ev, LiquidityModified):
+            self.checks.after_liq(ev)  # пул по шаблону, создатель не в реестре: дочитать реестр (или отложить)
         if sig is not None:
             self._on_signal(sig, it, start, now_ms())
-
-    def _funding_on_demand(self, liq: LiquidityModified) -> None:
-        """Пул подходит под шаблон, а создатель ещё не в реестре выплат — дочитать выплаты до этого блока."""
-        init: PoolInitialized | None = self.detector.pending.get(liq.pool_id)
-        if init is None or init.tx.sender in self.detector.funded:
-            return
-        same = liq if liq.tx.hash == init.tx.hash else None
-        if self.strategy.classify_pool(init, same, True).accepted and time.time() - self._t_funding >= self.sh.funding_ondemand_min_s:
-            log.info("template pool %s by unknown creator: refresh funding", init.pool_id)
-            self._refresh_funding(init.pos.block, cache=False, tolerant=True)
 
     def eth_usd_now(self) -> float:
         t, v = self._eth_usd
@@ -234,7 +245,7 @@ class Shadow:
 
     def _on_signal(self, sig: Signal, it: FeedItem, start_ms: float, detected_ms: float) -> None:
         """start_ms — начало обработки лога (для исторического реплея это и есть «получено»)."""
-        late = it.channel == "gap"  # найден при дозаполнении пропуска: запоздалый, считается как исторический
+        late = it.channel in ("gap", "audit")  # дозаполнение пропуска или сверка logs WS: запоздалый, считается как исторический
         live = it.recv_ms is not None and not late
         source = "late" if late else "live" if live else "historical"
         src = it.data if "blockTimestamp" in it.data else self.rpc.call("eth_getBlockByNumber", [hex(sig.block), False])
@@ -278,8 +289,12 @@ class Shadow:
         self.j.insert("heartbeat", run_id=self.run_id, ts=time.time(), head=self.head, heads=self.heads, channel=fs.channel,
                       d_n=d["n"], d_min=d["min"], d_p50=d["p50"], d_p90=d["p90"], d_max=d["max"], ws_connects=fs.ws_connects,
                       ws_drops=fs.ws_drops, gaps=fs.gaps, gaps_skipped=fs.gaps_skipped, rpc_errors=rpc_err, rpc_retries=self.rpc.retried,
-                      rss_mb=rss, pending=len(self.queue.pending), signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order)
+                      rss_mb=rss, pending=len(self.queue.pending), signals=st.signals, pools=st.pools_accepted, out_of_order=st.out_of_order,
+                      **(pc := self.checks.counts(fs)))
         log.info("heartbeat head %d heads %d channel %s recv-ts p50 %s ms, pools %d signals %d, rss %.0f MB, rpc_error %d, retries %d, "
-                 "gap_skipped %d", self.head, self.heads, fs.channel, None if d["p50"] is None else round(d["p50"]), st.pools_accepted,
-                 st.signals, rss, rpc_err, self.rpc.retried, fs.gaps_skipped)
+                 "gap_skipped %d; logs liq %d swap %d, ws missed %d (audits %d), inits %d, template unfunded %d (waiting %d, "
+                 "promoted %d), lookups %d (found %d)", self.head, self.heads, fs.channel, None if d["p50"] is None else round(d["p50"]),
+                 st.pools_accepted, st.signals, rss, rpc_err, self.rpc.retried, fs.gaps_skipped, pc["logs_liq"], pc["logs_swap"],
+                 fs.audit_missed, fs.audits, pc["pools_seen"], pc["unfunded"], len(self.detector.unfunded), pc["promoted"], pc["lookups"],
+                 pc["lookups_found"])
         self.watchdog.beat()

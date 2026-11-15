@@ -44,7 +44,7 @@ class HistTx:
     status: int
 
 
-def _hex_int(v: Any) -> int:
+def hex_int(v: Any) -> int:
     if v is None:
         return 0
     if isinstance(v, int):
@@ -132,7 +132,7 @@ class History:
         txs = self.hs.query(q, cache)["transactions"]
         out = []
         for t in txs:
-            if _hex_int(t.get("status")) != 1:
+            if hex_int(t.get("status")) != 1:
                 continue
             out.append(funding_from_tx({"hash": t["hash"], "from": t["from"], "to": t.get("to"), "blockNumber": t["block_number"],
                                         "transactionIndex": t["transaction_index"], "input": t.get("input") or "0x"}))
@@ -156,7 +156,7 @@ class History:
             ev = self.dec.decode(_rpc_log(lg), ref)
             if ev is not None:
                 events.append(ev)
-        ts = {int(b["number"]): _hex_int(b["timestamp"]) for b in res["blocks"]}
+        ts = {int(b["number"]): hex_int(b["timestamp"]) for b in res["blocks"]}
         return sorted(events, key=lambda e: e.pos), ts
 
     def pool_txs(self, pool_id: str, token: str, from_block: int, to_block: int) -> tuple[list[HistTx], dict[int, int]]:
@@ -170,7 +170,7 @@ class History:
         for t in res["transactions"]:
             h = str(t["hash"]).lower()
             out[h] = HistTx(int(t["block_number"]), int(t["transaction_index"]), h, str(t["from"]).lower(),
-                            str(t.get("to") or "").lower(), _hex_int(t.get("value")), t.get("input") or "0x", _hex_int(t.get("gas")),
-                            _hex_int(t.get("type")), _hex_int(t.get("status")))
-        ts = {int(b["number"]): _hex_int(b["timestamp"]) for b in res["blocks"]}
+                            str(t.get("to") or "").lower(), hex_int(t.get("value")), t.get("input") or "0x", hex_int(t.get("gas")),
+                            hex_int(t.get("type")), hex_int(t.get("status")))
+        ts = {int(b["number"]): hex_int(b["timestamp"]) for b in res["blocks"]}
         return sorted(out.values(), key=lambda x: (x.block, x.tx_index)), ts

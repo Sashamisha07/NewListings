@@ -49,7 +49,13 @@ def cmd_shadow(cfg: Config, a: argparse.Namespace) -> int:
         signal.signal(s, lambda *_: stop.set())
     j = Journal(cfg.journal_path)
     sd = Shadow(cfg, j, stop)
-    if a.from_block is not None:
+    if a.replay_live:
+        from .shadow_replay import run_live_replay
+
+        if a.from_block is None or a.to_block is None:
+            raise SystemExit("--replay-live: нужны --from-block и --to-block")
+        run_live_replay(sd, a.from_block, a.to_block, tuple(a.replay_without))
+    elif a.from_block is not None:
         sd.run_historical(a.from_block, a.to_block if a.to_block is not None else a.from_block)
     else:
         synth = None
@@ -139,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--seconds", type=float, default=None, help="остановиться через столько секунд (по умолчанию — до SIGINT/SIGTERM/kill)")
     s.add_argument("--from-block", type=int, default=None, help="исторический реплей живого режима: первый блок")
     s.add_argument("--to-block", type=int, default=None, help="исторический реплей: последний блок")
+    s.add_argument("--replay-live", action="store_true",
+                   help="с --from-block/--to-block: реплей живого пути (заголовки, модельные часы, реестр выплат на момент блока)")
+    s.add_argument("--replay-without", nargs="*", default=[], choices=["liq", "swaps"],
+                   help="реплей живого пути без логов этих подписок (модель подписки WS, которая их не доставляет)")
     s.add_argument("--synthetic", default=None, metavar="POOL_ID:INIT_BLOCK",
                    help="синтетический сигнал по свежему заголовку для этого пула (замер задержки, помечается synthetic)")
     s.add_argument("--synthetic-every-s", type=float, default=30.0)

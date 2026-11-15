@@ -27,6 +27,7 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
 | Shadow на N секунд | `var/venv/bin/nlbot shadow --seconds 900` |
 | Shadow + синтетический сигнал по свежему блоку раз в 30 с (замер задержки) | `var/venv/bin/nlbot shadow --synthetic <pool_id>:<блок Initialize>` |
 | Исторический реплей живого режима по диапазону блоков | `var/venv/bin/nlbot shadow --from-block A --to-block B` |
+| Реплей **живого пути** (заголовки, модельные часы, реестр выплат «на момент блока»), диагностика пропусков live | `var/venv/bin/nlbot --config <копия конфига с журналом в var/diag> shadow --replay-live --from-block A --to-block B [--replay-without liq]` |
 | Отчёт shadow (markdown в `var/shadow_report.md`) | `var/venv/bin/nlbot report --mode shadow` |
 | То же + CSV вариантов выхода (строка на сигнал × N) | `var/venv/bin/nlbot report --mode shadow --exits-csv data/bot/exit_rule_trades.csv` |
 | Live: реальные сделки, см. ниже | `BOT_PRIVATE_KEY=… var/venv/bin/nlbot live --live` |
@@ -85,8 +86,23 @@ python3 -m venv var/venv && var/venv/bin/pip install -e "bot[replay,dev]"
   - **Консоль не блокирует.** Лог-файл пишется напрямую, консоль — через очередь (`QueueHandler`/`QueueListener`, размер
     `console_queue_size`). Завис вывод (QuickEdit в Windows) — строки теряются только в консоли, процесс и файл не блокируются.
     Необработанная ошибка пишется в файл лога с traceback.
-- **Выплаты оператора.** Реестр загружается из HyperSync при старте и дочитывается каждые `funding_refresh_s`. Если
-  пул подходит под шаблон, а создатель неизвестен, реестр дочитывается сразу.
+- **Сверка подписки logs.** Пока WS подключён, отдельный поток раз в `log_audit_s` (5 с) читает те же логи по HTTP
+  `eth_getLogs` за блоки до курсора − `log_audit_lag_blocks` (10). Лог, которого WS не доставил, идёт в детектор в канале
+  `audit` (сигнал из него — `late`), счётчик — `audit_missed`, WARNING не чаще раза в `heartbeat_s`. `log_audit_s = 0` — выключить.
+- **Выплаты оператора и проверка создателя** (`shadow_pools.py`). Реестр загружается из HyperSync при старте и дочитывается
+  каждые `funding_refresh_s`. Пул по шаблону, создатель которого ещё не в реестре, не отбрасывается: он ждёт проверки
+  (`detector.unfunded`, не дольше `creator_check_window_blocks`). Реестр дочитывается сразу, а если с прошлого чтения прошло
+  меньше `funding_ondemand_min_s`, то на первом заголовке после этого интервала. Нашлась выплата раньше Initialize — пул принят.
+  Реестр покрыл блок Initialize, а выплаты нет — отказ. Покупка кластера через роутер фермы в ждущем пуле — реестр дочитывается
+  синхронно до обработки свопа. Покупка кластера в пуле, чьего Initialize в потоке не было, — Initialize и mint ищутся
+  `eth_getLogs` по pool id на `creator_check_window_blocks` назад, не раньше блока старта; один поиск на пул, находка — WARNING и
+  `feed_events.pool_lookup`. В heartbeat и `runs`: логи потока (`logs_liq`, `logs_swap`), `audits`/`audit_missed`, Initialize
+  (`pools_seen`), ждали проверки / приняты после неё (`unfunded`/`promoted`), поиски (`lookups`/`lookups_found`).
+- **Реплей живого пути** (`shadow_replay.py`, `--replay-live`). Тот же цикл `Shadow.loop`, что у `run_live`, но события берутся из
+  HyperSync по фильтрам подписок, а заголовок выдаётся на каждый блок. Часы модельные: блок × 0,2 с плюс реальное время
+  обработки, поэтому таймеры реестра идут как в live. Реестр на старте — до блока A − 1, дальше по таймеру и по требованию «на
+  момент блока». Сигналы пишутся как `historical`, запуск — `live-replay`. `--replay-without liq` моделирует подписку, которая не
+  доставляет Initialize/ModifyLiquidity. Сверку `log_audit` реплей не проходит: она часть LiveFeed. Журнал — отдельный конфиг в `var/diag`.
 - **На сигнал.** Решение risk (без принуждения: «вошёл бы / пропустил бы»). Затем стадии готовности: Quoter →
   calldata → `eth_estimateGas` от эфемерного адреса с балансом через state override → подпись buy, approve и
   Permit2.approve **случайным ключом в памяти**, который сразу выбрасывается. Ничего не отправляется.

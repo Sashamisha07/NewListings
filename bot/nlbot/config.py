@@ -126,6 +126,10 @@ class ShadowCfg:
     funding_refresh_s: float
     funding_ondemand_min_s: float
     pending_init_max_blocks: int
+    replay_chunk_blocks: int
+    creator_check_window_blocks: int
+    log_audit_s: float
+    log_audit_lag_blocks: int
     heartbeat_s: float
     log_file: Path
     log_max_bytes: int

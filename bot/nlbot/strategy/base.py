@@ -40,6 +40,10 @@ class Strategy(ABC):
         """Своп — сигнал на вход?"""
 
     @abstractmethod
+    def signal_candidate(self, swap: Swapped) -> bool:
+        """Своп мог бы быть сигналом в пуле оператора (проверки без пула: кто и через что): повод проверить неизвестный пул."""
+
+    @abstractmethod
     def signal_routers(self) -> list[str]:
         """Swap.sender, по которым фильтровать подписку на свопы."""
 

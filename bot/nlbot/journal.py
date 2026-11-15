@@ -68,12 +68,16 @@ SIGNAL_COLS = ["mode", "strategy", "pool_id", "token", "pool_init_block", "signa
                "detect_lag_s", "decision", "decision_reason"]
 
 
+# Счётчики shadow: логи потока, Initialize, ждущие проверки создателя, поиски Initialize (shadow_pools), сверка logs WS (logaudit).
+POOL_COUNTS = {k: "INTEGER" for k in ("pools_seen", "unfunded", "promoted", "lookups", "lookups_found", "logs_liq", "logs_swap",
+                                       "audits", "audit_missed")}
+
 # Колонки, добавленные после первой версии схемы: ALTER TABLE ADD COLUMN для существующих журналов (данные сохраняются,
 # у старых строк NULL = «не оценивалось»; в runs старая колонка gap_truncated_blocks остаётся пустой).
 # Окно liq_win_*: снятие ликвидности в блоках [B + from, B + to] включительно.
 ADDED_COLUMNS: dict[str, dict[str, str]] = {
-    "runs": {"gaps_skipped": "INTEGER", "gap_skipped_blocks": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER"},
-    "heartbeat": {"gaps_skipped": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER"},
+    "runs": {"gaps_skipped": "INTEGER", "gap_skipped_blocks": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER", **POOL_COUNTS},
+    "heartbeat": {"gaps_skipped": "INTEGER", "rpc_errors": "INTEGER", "rpc_retries": "INTEGER", **POOL_COUNTS},
     "shadow": {"liq_win_from_block": "INTEGER", "liq_win_to_block": "INTEGER", "liq_win_removed": "INTEGER",
                "liq_win_block": "INTEGER", "liq_win_after_entry_ms": "REAL"},
 }

@@ -74,6 +74,9 @@ class Farm1ca0abb8(Strategy):
         quote, token = (k.currency0, k.currency1) if k.currency0 in self.quotes else (k.currency1, k.currency0)
         return OperatorPool(init=init, first_liquidity=liq, token=token, quote=quote, creator=init.tx.sender)
 
+    def signal_candidate(self, swap: Swapped) -> bool:
+        return swap.sender == self.swap_sender and swap.tx.to == self.router and swap.tx.sender in self.cluster
+
     def is_signal(self, pool: OperatorPool, swap: Swapped) -> Verdict:
         if swap.sender != self.swap_sender or swap.tx.to != self.router:
             return Verdict(False, "swap not via farm router")

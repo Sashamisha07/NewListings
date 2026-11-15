@@ -4,10 +4,12 @@ LiveFeed — WebSocket (eth_subscribe newHeads + logs) с переподключ
 reconnect_max_s). Пока WS недоступен, работает запасной HTTP-опрос (eth_blockNumber, eth_getLogs, заголовок головы).
 WS считается мёртвым, если нет сообщений head_stale_s секунд. Пропуск блоков (обрыв, скачок головы) дозаполняется
 eth_getLogs по HTTP с блока курсора включительно порциями getlogs_chunk_blocks (частоту запросов держит RpcClient), дубликаты
-(блок, logIndex) отбрасываются. Дозаполненные логи идут в канале "gap" (запоздалые: shadow не смешивает их с живыми).
+(блок, tx, logIndex) отбрасываются. Дозаполненные логи идут в канале "gap" (запоздалые: shadow не смешивает их с живыми).
 Пропуск длиннее max_gap_blocks (процесс стоял) не дочитывается: он пропускается целиком, событие gap_skipped с from/to блоком
 уходит в журнал через note. Очередь WS длиннее ws_backlog_msgs сбрасывается с переподключением (тот же путь пропуска).
 Неудавшийся eth_getLogs не роняет поток: событие rpc_error в журнал, следующая порция.
+Пока WS подключён, поток сверки (logaudit) раз в log_audit_s читает те же логи по HTTP: лог, которого WS не доставил, выдаётся
+в канале "audit" (запоздалый, счётчик audit_missed).
 HistoricalFeed — логи диапазона блоков по HTTP (реплей живого режима на истории), без заголовков.
 """
 
@@ -19,10 +21,11 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Any
+from typing import Any, Protocol
 
 from .chain import RpcClient, RpcError, RpcFailure, get_logs
 from .config import ShadowCfg
+from .logaudit import LogAudit
 from .wsrpc import WsMsg, WsSubscriber
 
 log = logging.getLogger(__name__)
@@ -51,6 +54,16 @@ class FeedStats:
     gap_skipped_blocks: int = 0
     http_heads: int = 0
     channel: str = "none"
+    audits: int = 0  # тактов сверки logs WS с eth_getLogs (logaudit)
+    audit_missed: int = 0  # логов, которых WS не доставил, а сверка нашла
+
+
+class Feed(Protocol):
+    """Источник событий главного цикла shadow (LiveFeed, реплей live-пути)."""
+
+    stats: FeedStats
+
+    def items(self) -> Iterator[FeedItem]: ...
 
 
 def _now_ms() -> float:
@@ -64,7 +77,8 @@ class LiveFeed:
         self.sh, self.ua, self.rpc, self.filters, self.stop, self.note = sh, user_agent, rpc, filters, stop, note
         self.stats = FeedStats()
         self.cursor: int | None = None  # последний блок, логи которого начали выдаваться
-        self._seen: dict[int, set[int]] = {}
+        self._seen: dict[int, set[tuple[str, int]]] = {}
+        self._t_missed = 0.0
 
     def items(self) -> Iterator[FeedItem]:
         backoff = self.sh.reconnect_min_s
@@ -83,9 +97,12 @@ class LiveFeed:
             self.stats.channel = "ws"
             backoff = self.sh.reconnect_min_s
             log.info("ws connected: %s", self.sh.ws_url)
+            audit = LogAudit(self.sh, self.rpc, self.filters, lambda: self.cursor, q, self.note, self._audit_tick)
+            audit.start()
             try:
                 yield from self._ws_loop(q)
             finally:
+                audit.stop()
                 ws.close()
             if not self.stop.is_set():
                 self.stats.ws_drops += 1
@@ -103,6 +120,10 @@ class LiveFeed:
             if m.kind == "closed":
                 log.warning("ws closed: %s", m.data.get("reason"))
                 return
+            if m.kind == "audit":
+                if not m.data.get("removed") and self._fresh(m.data):
+                    yield self._missed(m)
+                continue
             it = FeedItem("head" if m.kind == "heads" else "log", m.recv_ms, m.data, "ws")
             if it.kind == "log" and m.data.get("removed"):
                 continue
@@ -110,8 +131,21 @@ class LiveFeed:
             if it.kind == "head" or self._fresh(m.data):
                 yield it
 
+    def _audit_tick(self) -> None:
+        self.stats.audits += 1
+
+    def _missed(self, m: WsMsg) -> FeedItem:
+        """Лог нашла сверка, а WS не доставил: канал audit (запоздалый); WARNING не чаще раза в heartbeat_s."""
+        self.stats.audit_missed += 1
+        if time.time() - self._t_missed >= self.sh.heartbeat_s:
+            self._t_missed = time.time()
+            log.warning("ws subscription missed log block %d tx %s topic0 %s (missed so far %d): taken from eth_getLogs audit",
+                        int(m.data["blockNumber"], 16), m.data["transactionHash"], str(m.data["topics"][0])[:10], self.stats.audit_missed)
+        return FeedItem("log", m.recv_ms, m.data, "audit")
+
     def _fresh(self, lg: dict[str, Any]) -> bool:
-        b, i = int(lg["blockNumber"], 16), int(lg["logIndex"], 16)
+        """Дубликат — тот же (блок, tx, logIndex): ключ не теряет лог, даже если узел нумерует logIndex внутри транзакции."""
+        b, i = int(lg["blockNumber"], 16), (str(lg["transactionHash"]).lower(), int(lg["logIndex"], 16))
         s = self._seen.setdefault(b, set())
         if i in s:
             return False
