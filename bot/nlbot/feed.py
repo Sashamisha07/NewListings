@@ -1,7 +1,9 @@
 """Поток данных shadow: заголовки блоков и логи по фильтрам.
 
 LiveFeed — WebSocket (eth_subscribe newHeads + logs) с переподключением (пауза удваивается от reconnect_min_s до
-reconnect_max_s). Пока WS недоступен, работает запасной HTTP-опрос (eth_blockNumber, eth_getLogs, заголовок головы).
+reconnect_max_s). Подключение, подписка и закрытие идут в потоках (wsrpc), главный цикл их не ждёт: пока WS подключается,
+в паузе перед переподключением или не ответил за ws_open_deadline_s, работает запасной HTTP-опрос (eth_blockNumber,
+eth_getLogs, заголовок головы), а пустой такт и сбой HTTP дают kind="tick" (heartbeat и --seconds не зависят от сети).
 WS считается мёртвым, если нет сообщений head_stale_s секунд. Пропуск блоков (обрыв, скачок головы) дозаполняется
 eth_getLogs по HTTP с блока курсора включительно порциями getlogs_chunk_blocks (частоту запросов держит RpcClient), дубликаты
 (блок, tx, logIndex) отбрасываются. Дозаполненные логи идут в канале "gap" (запоздалые: shadow не смешивает их с живыми).
@@ -23,6 +25,8 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Protocol
 
+from websockets.sync.client import connect
+
 from .chain import RpcClient, RpcError, RpcFailure, get_logs
 from .config import ShadowCfg
 from .logaudit import LogAudit
@@ -33,7 +37,7 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class FeedItem:
-    kind: str  # "head" | "log"
+    kind: str  # "head" | "log" | "tick" (ничего не пришло: цикл проверяет heartbeat и остановку)
     recv_ms: float | None  # момент получения (None — исторические данные)
     data: dict[str, Any]
     channel: str  # "ws" | "http" | "gap" | "hist"
@@ -72,9 +76,11 @@ def _now_ms() -> float:
 
 class LiveFeed:
     def __init__(self, sh: ShadowCfg, user_agent: str, rpc: RpcClient, filters: dict[str, dict[str, Any]], stop: threading.Event,
-                 note: Callable[..., None]) -> None:
-        """note(kind, block_from=, block_to=, detail=) — запись события канала в журнал (gap_skipped, rpc_error)."""
+                 note: Callable[..., None], connect_fn: Callable[..., Any] = connect) -> None:
+        """note(kind, block_from=, block_to=, detail=) — запись события канала в журнал (gap_skipped, rpc_error);
+        connect_fn — фабрика WS-соединения (в тестах поддельный транспорт)."""
         self.sh, self.ua, self.rpc, self.filters, self.stop, self.note = sh, user_agent, rpc, filters, stop, note
+        self.connect_fn = connect_fn
         self.stats = FeedStats()
         self.cursor: int | None = None  # последний блок, логи которого начали выдаваться
         self._seen: dict[int, set[tuple[str, int]]] = {}
@@ -84,12 +90,16 @@ class LiveFeed:
         backoff = self.sh.reconnect_min_s
         while not self.stop.is_set():
             q: Queue[WsMsg] = Queue()
-            ws = WsSubscriber(self.sh.ws_url, self.ua, self.sh.connect_timeout_s, q, self.sh.ws_backlog_msgs)
-            try:
-                ws.open({"heads": ["newHeads"], **{n: ["logs", f] for n, f in self.filters.items()}})
-            except Exception as e:  # noqa: BLE001  любая ошибка подключения -> HTTP на время паузы
+            ws = WsSubscriber(self.sh.ws_url, self.ua, self.sh.connect_timeout_s, self.sh.ws_close_timeout_s, q, self.sh.ws_backlog_msgs,
+                              self.connect_fn)
+            ws.start({"heads": ["newHeads"], **{n: ["logs", f] for n, f in self.filters.items()}})
+            yield from self._http_for(self.sh.ws_open_deadline_s, q.empty)  # HTTP-опрос, пока WS подключается
+            m = None if q.empty() else q.get()
+            if m is None or m.kind != "opened":
                 self.stats.ws_failures += 1
-                log.warning("ws connect failed (%s); http fallback for %.0f s", e, backoff)
+                why = f"no answer in {self.sh.ws_open_deadline_s:.0f} s" if m is None else m.data.get("reason")
+                log.warning("ws connect failed (%s); http fallback for %.0f s", why, backoff)
+                ws.close()
                 yield from self._http_for(backoff)
                 backoff = min(backoff * 2, self.sh.reconnect_max_s)
                 continue
@@ -106,6 +116,7 @@ class LiveFeed:
                 ws.close()
             if not self.stop.is_set():
                 self.stats.ws_drops += 1
+                yield from self._http_for(backoff)  # пауза перед переподключением тоже на HTTP
 
     def _ws_loop(self, q: Queue[WsMsg]) -> Iterator[FeedItem]:
         while not self.stop.is_set():
@@ -196,16 +207,18 @@ class LiveFeed:
                 if not lg.get("removed") and self._fresh(lg):
                     yield FeedItem("log", now, lg, channel)
 
-    def _http_for(self, seconds: float) -> Iterator[FeedItem]:
+    def _http_for(self, seconds: float, until: Callable[[], bool] = lambda: True) -> Iterator[FeedItem]:
+        """Запасной HTTP-опрос не дольше seconds, пока until() истинно; пустой такт и сбой HTTP дают kind="tick"."""
         self.stats.channel = "http"
         end = time.time() + seconds
-        while not self.stop.is_set() and time.time() < end:
+        while not self.stop.is_set() and time.time() < end and until():
             try:
                 head = int(str(self.rpc.call("eth_blockNumber")), 16)
                 if self.cursor is None:
                     self.cursor = head - 1
                 if head <= self.cursor:
-                    self.stop.wait(self.sh.http_poll_s)
+                    self.stop.wait(min(self.sh.http_poll_s, max(0.0, end - time.time())))
+                    yield FeedItem("tick", _now_ms(), {}, "http")
                     continue
                 yield from self._fill(self.cursor + 1, head, "http" if head - self.cursor <= self.sh.late_gap_blocks else "gap")
                 hdr = self.rpc.call("eth_getBlockByNumber", [hex(head), False])
@@ -214,7 +227,8 @@ class LiveFeed:
                 yield FeedItem("head", _now_ms(), dict(hdr), "http")
             except Exception as e:  # noqa: BLE001  HTTP тоже может падать: пауза и повтор
                 log.warning("http poll failed: %s", e)
-                self.stop.wait(1.0)
+                self.stop.wait(min(1.0, max(0.0, end - time.time())))
+                yield FeedItem("tick", _now_ms(), {}, "http")
 
 
 class HistoricalFeed:

@@ -136,7 +136,9 @@ out_dir = "data/bot"
 # дозаполнение пропусков и все eth_call. Платный провайдер: заменить оба URL (ключ в URL провайдера, файл не коммитить).
 ws_url = "wss://base-rpc.publicnode.com"
 http_url = "https://base-rpc.publicnode.com"
-connect_timeout_s = 10.0
+connect_timeout_s = 10.0          # open_timeout рукопожатия WS и ожидание ответа eth_subscribe
+ws_open_deadline_s = 20.0         # жёсткий срок подключения WS целиком (DNS, TCP, TLS, подписки): позже — попытка бросается, дальше HTTP
+ws_close_timeout_s = 2.0          # ожидание закрытия WS; закрытие идёт в отдельном потоке и главный цикл не блокирует
 reconnect_min_s = 1.0             # пауза перед переподключением WS: от min, удваивается до max
 reconnect_max_s = 30.0
 head_stale_s = 5.0                # нет newHeads дольше -> WS считается мёртвым, переподключение

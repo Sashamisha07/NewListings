@@ -6,7 +6,7 @@ X = S + exit_after_signal_s (risk.exit_block; B >= X -> не входить, ent
 (shadow.exit_variants_s). Когда голова доходит до max(X, X_v, конец окна liq_win) + 2, оценка идёт в отдельном потоке
 (shadow_eval.EvalQueue), результат — в журнал (shadow, shadow_exits) и в risk (стопы «сработали бы»). Позиция risk освобождается по X.
 Пул по шаблону от создателя не из реестра выплат и своп кластера в непринятом пуле — проверки по требованию (shadow_pools).
-Heartbeat раз в heartbeat_s: блоки, задержка канала, переподключения, RSS, rpc_error, логи потока. Временные ошибки RPC (RpcFailure
+Heartbeat раз в heartbeat_s (и на пустой такт ленты tick, при любом состоянии WS): блоки, задержка, RSS. Временные ошибки RPC (RpcFailure
 после повторов клиента) события не роняют: запись в feed_events (rpc_error), WARNING, работа продолжается. Сторож (watchdog)
 завершает процесс с ненулевым кодом, если heartbeat не писался дольше watchdog_kill_s.
 Сигналы, найденные при дозаполнении пропуска (канал gap), — запоздалые: source = late, живой замер задержки они не портят.
@@ -58,24 +58,19 @@ class Shadow:
                             sleep=stop.wait)
         self.rpc = RpcClient(sh.http_url, cfg.network.rpc_user_agent, retries=sh.rpc_retries, timeout=sh.rpc_timeout_s, throttle=throttle)
         self.watchdog = Watchdog(sh)
-        self.events: Counter[str] = Counter()  # события канала этого запуска по видам (feed_events)
-        self.state = ChainState(self.rpc, cfg)
-        self.strategy = load_strategy(cfg)
+        self.events: Counter[str] = Counter()  # события канала запуска по видам (feed_events)
+        self.state, self.strategy = ChainState(self.rpc, cfg), load_strategy(cfg)
         self.detector = Detector(self.strategy, strict=False, keep_unfunded_blocks=sh.creator_check_window_blocks)
-        self.dec = LogDecoder(cfg)
-        self.risk = RiskManager(cfg.risk, enforce=False)
+        self.dec, self.risk = LogDecoder(cfg), RiskManager(cfg.risk, enforce=False)
         self.probe = ReadyProbe(cfg, self.rpc, self.state)
         self.queue = EvalQueue(cfg, journal, self.risk, Evaluator(cfg, self.rpc, self.state, self._load_sim()), self.event)
-        self.hist = History(cfg)
-        self.deltas = HeadDeltas()
+        self.hist, self.deltas = History(cfg), HeadDeltas()
         self.run_id = self.start_block = 0
         self.log_counts: Counter[str] = Counter()  # логи потока по видам (liq: Initialize/ModifyLiquidity, swap)
-        self.head = self.heads = 0
-        self.base_fee = 0
-        self.funded_to = 0
+        self.head = self.heads = self.base_fee = self.funded_to = 0
         self._eth_usd: tuple[float, float] = (0.0, 0.0)  # (момент, курс)
         self._t_funding = self._t_heartbeat = self._t_synth = 0.0
-        self.clock: Callable[[], float] = time.time  # таймеры реестра выплат и heartbeat (реплей live-пути: модельное время)
+        self.clock: Callable[[], float] = time.time  # таймеры реестра выплат и heartbeat (реплей: модельное время)
         self.synthetic: tuple[OperatorPool, float] | None = None
         self.checks = CreatorChecks(self)
         t, pm = cfg.topics, cfg.contracts.pool_manager
@@ -154,6 +149,8 @@ class Shadow:
         for it in feed.items():
             if it.kind == "head":
                 self._on_head(it, feed.stats)
+            elif it.kind == "tick":
+                self._beat(feed.stats)
             else:
                 self._on_log(it)
             if max_seconds is not None and time.time() - t0 >= max_seconds:
@@ -182,8 +179,7 @@ class Shadow:
     def _on_head(self, it: FeedItem, fs: FeedStats) -> None:
         n = it.block
         ts_ms, exact = block_ts_ms(it.data)
-        self.head, self.heads = n, self.heads + 1
-        self.base_fee = int(it.data.get("baseFeePerGas") or "0x0", 16)
+        self.head, self.heads, self.base_fee = n, self.heads + 1, int(it.data.get("baseFeePerGas") or "0x0", 16)
         if it.recv_ms is not None and exact and it.channel == "ws":
             self.deltas.add(it.recv_ms, ts_ms)
         self.queue.on_head(n)
@@ -195,8 +191,11 @@ class Shadow:
         if self.synthetic and it.recv_ms is not None and now - self._t_synth >= self.synthetic[1]:
             self._t_synth = now
             synthetic_signal(self, it, ts_ms, exact)
-        if now - self._t_heartbeat >= self.sh.heartbeat_s:
-            self._t_heartbeat = now
+        self._beat(fs)
+
+    def _beat(self, fs: FeedStats) -> None:
+        if self.clock() - self._t_heartbeat >= self.sh.heartbeat_s:
+            self._t_heartbeat = self.clock()
             self._heartbeat(fs)
 
     def txref(self, h: str) -> TxRef:

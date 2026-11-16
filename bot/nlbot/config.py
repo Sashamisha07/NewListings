@@ -116,6 +116,8 @@ class ShadowCfg:
     ws_url: str
     http_url: str
     connect_timeout_s: float
+    ws_open_deadline_s: float
+    ws_close_timeout_s: float
     reconnect_min_s: float
     reconnect_max_s: float
     head_stale_s: float

@@ -1,4 +1,4 @@
-"""Сверка подписки logs WS с eth_getLogs (shadow, отдельный поток на время соединения WS).
+"""Сверка подписки logs WS с eth_getLogs (shadow, отдельный поток на время соединения WS, остановка не блокирует).
 
 Раз в log_audit_s поток читает по HTTP логи тех же фильтров за блоки [от, курсор − log_audit_lag_blocks] (отставание даёт WS
 доставить свои логи раньше) и кладёт их в очередь WS как kind="audit". Главный поток (LiveFeed) отбрасывает уже полученные
@@ -38,10 +38,9 @@ class LogAudit:
             self._thread.start()
 
     def stop(self) -> None:
+        """Не ждёт поток: он может сидеть в HTTP-запросе; демон завершится сам (результат уйдёт в брошенную очередь)."""
         self._done.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self.sh.rpc_timeout_s + 5)
-            self._thread = None
+        self._thread = None
 
     def _run(self) -> None:
         while not self._done.wait(self.sh.log_audit_s):
